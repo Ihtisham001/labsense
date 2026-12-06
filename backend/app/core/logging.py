@@ -1,0 +1,87 @@
+"""Structured JSON logging with request context and sensitive-field redaction."""
+
+import json
+import logging
+import sys
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from typing import Any
+
+request_id_ctx: ContextVar[str | None] = ContextVar("request_id", default=None)
+
+SENSITIVE_KEYS = frozenset(
+    {
+        "password",
+        "token",
+        "authorization",
+        "secret",
+        "ssn",
+        "aadhaar",
+        "patient_name",
+        "full_name",
+        "dob",
+        "date_of_birth",
+        "phone",
+        "email",
+        "address",
+    }
+)
+
+
+def _redact_mapping(data: dict[str, Any]) -> dict[str, Any]:
+    """Redact potential PII/PHI or credential keys from structured log extras."""
+    sanitized: dict[str, Any] = {}
+    for key, val in data.items():
+        if key.lower() in SENSITIVE_KEYS:
+            sanitized[key] = "[REDACTED]"
+        elif isinstance(val, dict):
+            sanitized[key] = _redact_mapping(val)
+        else:
+            sanitized[key] = val
+    return sanitized
+
+
+class JsonFormatter(logging.Formatter):
+    """Formats log records as single-line JSON for log aggregation."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        req_id = request_id_ctx.get()
+        if req_id:
+            payload["request_id"] = req_id
+
+        extra = getattr(record, "extra_data", None)
+        if isinstance(extra, dict):
+            payload["context"] = _redact_mapping(extra)
+
+        if record.exc_info and record.exc_info[0] is not None:
+            payload["exception_type"] = record.exc_info[0].__name__
+
+        return json.dumps(payload, default=str)
+
+
+def configure_logging(log_level: str = "INFO") -> None:
+    """Configure root logger and uvicorn loggers with structured JSON formatting."""
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+
+    root_logger = logging.getLogger()
+    root_logger.handlers.clear()
+    root_logger.addHandler(handler)
+    root_logger.setLevel(getattr(logging, log_level, logging.INFO))
+
+    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        lib_logger = logging.getLogger(logger_name)
+        lib_logger.handlers.clear()
+        lib_logger.addHandler(handler)
+        lib_logger.propagate = False
+
+
+def get_logger(name: str) -> logging.Logger:
+    """Return a module-scoped logger."""
+    return logging.getLogger(name)

@@ -1,0 +1,20 @@
+# Core Web & API
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.10.0,<3.0.0
+pydantic-settings>=2.6.0,<3.0.0
+
+# Database & Migrations
+sqlalchemy>=2.0.36,<2.1.0
+alembic>=1.14.0,<2.0.0
+psycopg[binary]>=3.2.3,<4.0.0
+
+# Analytics & Data Processing Foundation
+numpy>=2.1.0,<3.0.0
+pandas>=2.2.3,<3.0.0
+scikit-learn>=1.6.0,<2.0.0
+
+# Testing & Quality
+httpx>=0.28.0,<1.0.0
+pytest>=8.3.0,<10.0.0
+ruff>=0.8.0,<1.0.0
