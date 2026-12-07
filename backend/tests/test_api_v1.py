@@ -17,14 +17,14 @@ def test_api_v1_system_health(client: TestClient) -> None:
     assert response.json()["status"] == "ok"
 
 
-def test_api_v1_system_info_marks_auth_as_future_milestone(client: TestClient) -> None:
+def test_api_v1_system_info_reports_auth_status(client: TestClient) -> None:
     with patch("app.services.health_service.check_database_connection", return_value=True):
         response = client.get("/api/v1/system/info")
 
     assert response.status_code == 200
     data = response.json()
     assert data["api_version"] == "v1"
-    assert data["authentication_status"] == "not_implemented_future_milestone"
+    assert data["authentication_status"] == "jwt_argon2_active_rbac_foundation"
     assert data["synthetic_data_only"] is True
     assert "not a diagnostic or treatment recommendation system" in data["clinical_disclaimer"]
 

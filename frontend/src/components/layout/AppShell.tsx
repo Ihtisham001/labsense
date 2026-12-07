@@ -14,6 +14,18 @@ const PAGE_METADATA: Record<string, { title: string; subtitle: string }> = {
     title: "Patient Management",
     subtitle: "Synthetic patient registry, consent state, and quality review flags",
   },
+  "/patients/profile": {
+    title: "Patient Account & Profile",
+    subtitle: "Self-service patient demographic and contact profile management",
+  },
+  "/invitations": {
+    title: "Patient Invitations",
+    subtitle: "Organization patient onboarding invitations and expiration tracking",
+  },
+  "/invitations/accept": {
+    title: "Accept Organization Invitation",
+    subtitle: "Channel-verified patient onboarding (does not grant clinical consent)",
+  },
   "/records": {
     title: "Medical Records",
     subtitle: "Object-storage metadata index and laboratory report extraction pipeline",

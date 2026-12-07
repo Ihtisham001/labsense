@@ -1,57 +1,89 @@
 # LabSense Database Foundation
 
-LabSense uses **PostgreSQL 16** managed through **SQLAlchemy 2.0** and **Alembic** (`backend/alembic/versions/0001_initial_foundation_schema.py`).
+LabSense uses **PostgreSQL 16** managed through **SQLAlchemy 2.0** and **Alembic** (`0001_initial_foundation_schema.py`, `0002_auth_foundation.py`, `0003_auth_hardening.py`, `0004_multi_tenant_and_consent.py`, `0005_patient_onboarding_and_invitations.py`, `0006_medical_documents.py`, `0007_ocr_extraction.py`, `0008_ocr_hardening.py`).
 
 ## Entity-Relationship Overview
 
 ```
-users 1 ─── 0..1 patients
-                  │
-                  ├──< patient_consents >── (optional) users (granted_to_user_id)
-                  ├──< medical_documents
-                  │         │
-                  │         └──< laboratory_reports
-                  │                   │
-                  │                   └──< test_results >── test_parameters
-users 1 ───< audit_logs
+organizations 1 ──< organization_memberships >── 1 users
+      │                                              │
+      ├──< patient_invitations                       │
+      ├──< patient_organizations >── 1 patients ─────┘ (0..1)
+      │                                  │
+      ├──< patient_consents ─────────────┤
+      ├──< medical_documents ────────────┤
+      │         │                        │
+      │         └──< laboratory_reports ─┘
+      │                   │
+      │                   └──< test_results >── test_parameters
+      └──< audit_logs >── users
 ```
 
 ## Table Reference
 
 ### 1. `users`
-Stores portal identities for RBAC (`patient`, `doctor`, `lab_technician`, `admin`).
-- `password_hash` is nullable during Milestone 1 while authentication is pending.
+Stores portal identities for RBAC (`patient`, `doctor`, `laboratory_staff`, `admin`).
+- Includes `password_hash` (Argon2id hash, never plaintext), `is_active`, and `last_login_at`.
 - Access control: Only `admin` and identity-management services can list or mutate user accounts.
 
-### 2. `patients`
-Anchors demographic records and links optionally to a portal `users.id`.
-- Includes `is_synthetic` (`BOOLEAN`, default `true`) to strictly segregate demonstration data from real clinical deployments.
-- Includes `deleted_at` for soft-delete retention workflows prior to scheduled cryptographic purge.
-- Access control: Accessible by the owning `patient`, explicitly consented `doctor` accounts, or `lab_technician` within scoped workflows.
+### 1a. `auth_sessions`
+Tracks active and revoked authentication sessions (`id` matches JWT `sid` and `refresh_tokens.token_family_id`).
+- Tracks `user_id`, `expires_at`, `revoked_at`, and `revocation_reason` for immediate JWT session revocation on logout or refresh-token replay.
+
+### 1b. `refresh_tokens`
+Stores SHA-256 hashes of opaque refresh tokens (`token_hash`, 64-char hex) for rotation and revocation.
+- Tracks `user_id`, `token_family_id`, `replaced_by_token_id`, `expires_at`, `revoked_at`, and `revocation_reason`.
+- Plaintext refresh tokens are never stored in PostgreSQL.
+
+### 2. `organizations`, `organization_memberships`, and `patient_organizations`
+- `organizations`: Tenant entities (`diagnostic_lab`, `hospital`, `clinic`) with `status` (`active`, `suspended`, `archived`) and optional unique `registration_identifier`.
+- `organization_memberships`: Associates a `user_id` with an `organization_id`, organization-scoped `role` (`org_admin`, `doctor`, `laboratory_staff`, `viewer`), and `status` (`active`, `invited`, `suspended`, `revoked`), enforced unique per `(user_id, organization_id)`.
+- `patient_organizations`: Links a `patient_id` to zero or more organizations (`status`: `active`, `inactive`, `revoked`) with an optional `external_patient_reference` unique within `(organization_id, external_patient_reference)` so internal identifiers never leak across tenants.
+
+### 2a. `patients`
+Anchors demographic, contact, and clinical-record profiles, linked uniquely to `users.id` (`unique`).
+- Extended in `0005` with optional `gender`, `phone_number`, `email`, `blood_group`, `address`, `city`, `state`, `postal_code`, `country`, `emergency_contact_name`, `emergency_contact_phone` (no government ID numbers stored).
+- Includes `is_synthetic` (`BOOLEAN`, default `true`) and `deleted_at` for soft-delete retention workflows.
+- Access control: Editable only by the owning `patient` (`PUT /api/v1/patients/me`); readable by org members only via `authorize_patient_clinical_access` (`GET /api/v1/patients/{patient_id}`).
+
+### 2b. `patient_invitations`
+Stores organization-scoped, single-use onboarding invitations (`token_hash`, `verification_code_hash` SHA-256 digests; never plaintext).
+- Tracks `delivery_channel` (`email`, `sms`), `invited_email`, `invited_phone`, `external_patient_reference`, `status` (`pending`, `accepted`, `expired`, `revoked`), `expires_at`, `accepted_at`, `revoked_at`, and `verification_attempts`.
+- Accepting an invitation creates a `patient_organizations` link only and never grants `patient_consents`.
 
 ### 3. `patient_consents`
-Tracks granular, time-bounded, revocable patient consent (`granted`, `revoked`, `expired`).
-- Fields: `patient_id`, `granted_to_user_id`, `purpose` (e.g., `lab_analytics`, `clinical_review`, `ai_summary`), `granted_at`, `revoked_at`, `expires_at`, `revocation_reason`.
-- Access control: Only the patient (or authorized legal guardian/admin under documented policy) can grant or revoke consent; API services must check active consent before releasing clinical views.
+Tracks granular, organization-scoped, time-bounded, revocable patient consent (`granted`, `revoked`, `expired`).
+- Fields: `patient_id`, `organization_id`, `granted_to_user_id`, `recorded_by_user_id`, `revoked_by_user_id`, `purpose`, `policy_version`, `status`, `granted_at`, `revoked_at`, `expires_at`, `revocation_reason`, `audit_metadata`.
+- Access control: Never created automatically on registration; enforced by `authorize_patient_clinical_access` before any clinical read.
 
 ### 4. `medical_documents`
-Indexes uploaded medical files **without storing file bytes in PostgreSQL**.
-- Storage pointers: `storage_provider`, `object_storage_bucket`, `object_storage_key` (unique), `sha256_checksum`, `encryption_key_id`.
+Indexes uploaded medical files **without storing file bytes in PostgreSQL**, scoped via `organization_id` and `patient_id`.
+- Milestone 03B metadata & archival columns (`0006`): `document_category` (`laboratory_report`, `blood_test_report`, `radiology_report`, `prescription`, `discharge_summary`, `medical_history`, `other`), `description`, `document_date`, `document_status` (`active`, `archived`), `archived_at`, `archived_by_user_id`, `archive_reason`, and composite indexes `(organization_id, patient_id, document_status, created_at)` and `(patient_id, document_status, created_at)`.
+- Internal storage pointers (never returned by API responses): `storage_provider`, `object_storage_bucket`, `object_storage_key` (unique randomized key), `sha256_checksum`, `encryption_key_id`.
 - Pipeline state: `processing_status` (`pending`, `processing`, `extracted`, `review_required`, `failed`) and `retention_until`.
-- Access control: Download access requires valid RBAC + active consent + audit log write, issuing short-lived presigned object-storage URLs.
+- Access control: Upload/list/metadata/download/archival require owning-patient access or full 6-step `authorize_patient_clinical_access` enforcement, emit audit log rows (`document.uploaded`, `document.upload_rejected`, `document.listed`, `document.viewed`, `document.downloaded`, `document.archived`), and stream downloads privately without public URLs.
 
 ### 5. `laboratory_reports`
 Structured diagnostic report headers optionally linked to a source `medical_documents.id`.
 - Fields: `lab_name`, `report_code`, `collected_at`, `reported_at`, `validation_status` (`pending_review`, `validated`, `flagged_quality_alert`, `rejected`), `reviewed_by_user_id`.
-- Access control: `lab_technician` and `doctor` roles may update `validation_status`; `patient` role has read-only access to validated reports.
+- Access control: `laboratory_staff` and `doctor` roles may update `validation_status`; `patient` role has read-only access to validated reports.
 
-### 6. `test_parameters`
-Canonical dictionary of laboratory analytes (`code`, `name`, `category`, `standard_unit`, `reference_low`, `reference_high`, `critical_low`, `critical_high`).
-- Access control: Reference data readable by authenticated users; editable only by `admin` / clinical governance roles.
+### 6. `test_parameters`, `test_parameter_aliases`, `lab_units`, `unit_conversion_rules`, and `lab_reference_intervals` (Milestone 04B)
+Canonical dictionary and standardization catalogue (`0010_lab_test_catalogue`):
+- `test_parameters`: Canonical analytes (`code`, `name`, `category`, `category_slug`, `loinc_code`, `value_type`, `standard_unit`, `is_active`). `reference_low`, `reference_high`, `critical_low`, `critical_high` remain nullable (`NULL` for seeded items) so LabSense never invents clinically authoritative reference ranges.
+- `test_parameter_aliases`: Alternative names (`alias_name`, `normalized_alias`, `is_ambiguous`, `match_priority`) decoupled from canonical names with unique `(parameter_id, normalized_alias)` so ambiguous aliases can point to multiple parameters and require manual confirmation.
+- `lab_units`: Canonical measurement units (`code`, `display_name`, `dimension`, `is_active`).
+- `unit_conversion_rules`: Strictly analyte-bound conversion rules (`parameter_id`, `from_unit`, `to_unit`, `multiplier`, `offset_value`, `formula_description`, `scientific_basis`) preventing generic unvalidated conversions or qualitative coercion.
+- `lab_reference_intervals`: Tenant- and laboratory-specific reference intervals (`organization_id`, `parameter_id`, `laboratory_name`, `unit`, `interval_type`, `sex_applicability`, `age_min_years`, `age_max_years`, `reference_low`, `reference_high`, `reference_text`, `source_note`), strictly separated from clinical diagnostic thresholds.
+- Access control: Catalogue reads available to authenticated users; global canonical test/alias writes require `ADMIN` or clinical/admin org staff; laboratory reference intervals are strictly tenant-isolated and editable only by `ORG_ADMIN`, `DOCTOR`, and `LABORATORY_STAFF`. Patients and `VIEWER` accounts cannot mutate catalogue or interval entries.
 
 ### 7. `test_results`
-Individual measurements tied to a `laboratory_reports` header and canonical `test_parameters` entry.
-- Captures `raw_parameter_name`, `numeric_value` (`NUMERIC(12,4)`), `text_value`, `unit`, `flag` (`normal`, `low`, `high`, `critical_low`, `critical_high`, `quality_alert`), `extraction_confidence`, and `is_verified`.
+Individual measurements tied to a `laboratory_reports` header and optional canonical `test_parameters` entry (`nullable` by design so clinician-approved analytes from external laboratories that have no pre-seeded canonical `TestParameter` dictionary code or rejected mappings retain their exact original name, unit, and printed reference range without forcing dictionary coercion or inventing ranges).
+- Captures `raw_parameter_name`, `numeric_value` (`NUMERIC(12,4)`), `text_value`, `unit` (`VARCHAR(64)`), original verbatim snapshot (`original_value_text`, `original_numeric_value`, `original_unit`), optional explicitly approved conversion outputs (`standardized_numeric_value`, `standardized_unit`, `unit_conversion_applied`, `conversion_provenance_json`), optional `lab_reference_interval_id`, `reference_low`, `reference_high`, `reference_range_text`, `printed_flag`, `page_number`, `flag` (`normal`, `low`, `high`, `critical_low`, `critical_high`, `quality_alert`), `extraction_confidence`, `is_verified`, `source_candidate_id` (`UNIQUE` FK ensuring idempotent single confirmation per candidate), `approved_by_user_id`, and `approved_at`.
+
+### 7a. `document_processing_jobs` and `extracted_lab_candidates` (Milestone 04A / 04A.1 / 04A.2)
+- `document_processing_jobs`: Tracks async OCR `purpose`, status (`queued`, `running`, `completed`, `failed`), `processing_stage`, `extraction_method`, `page_count`, `extracted_text`, `extracted_pages_json` (including per-page `ocr_confidence`), safe `error_code`/`error_message_safe`, and `retry_count`, with partial unique index `uq_doc_proc_jobs_active_document` preventing duplicate concurrent jobs per document.
+- `extracted_lab_candidates`: Stores unconfirmed deterministic extractions (`test_name_original`, optional `normalized_test_name`, `result_value_original`, `is_numeric`, `numeric_value`, `unit_original`, `reference_range_original`, `printed_flag`, `specimen`, `collection_date`, `page_number`, `source_text`, separate `ocr_confidence` vs. heuristic `parser_confidence`, conservative `extraction_confidence`, `needs_review`, `review_notes`, `review_status` [`pending`, `edited`, `approved`, `rejected`], reviewer/rejection audit columns, and `confirmed_test_result_id`). `laboratory_reports` enforces unique `(document_id, organization_id, report_code)` via `uq_laboratory_reports_doc_org_code` (`WHERE document_id IS NOT NULL`), allowing multiple distinct reports from one document while preserving concurrency-safe default-report creation. Only explicitly approved candidates are promoted to `test_results`.
 
 ### 8. `audit_logs`
 Append-only security and compliance trail recording `actor_user_id`, `actor_role`, `action`, `resource_type`, `resource_id`, `outcome`, `ip_address_hash`, and sanitized `metadata_json`.

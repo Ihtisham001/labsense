@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Uuid, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -19,6 +19,12 @@ class AuditLog(UUIDPrimaryKeyMixin, Base):
     actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="SET NULL"),
         index=True,
         nullable=True,
     )
@@ -39,3 +45,15 @@ class AuditLog(UUIDPrimaryKeyMixin, Base):
         default=lambda: datetime.now(UTC),
         index=True,
     )
+
+
+@event.listens_for(AuditLog, "before_update")
+def _prevent_audit_log_update(_mapper: Any, _connection: Any, _target: AuditLog) -> None:
+    """Enforce append-only audit integrity at the ORM layer."""
+    raise RuntimeError("AuditLog entries are immutable and cannot be updated.")
+
+
+@event.listens_for(AuditLog, "before_delete")
+def _prevent_audit_log_delete(_mapper: Any, _connection: Any, _target: AuditLog) -> None:
+    """Enforce append-only audit integrity at the ORM layer."""
+    raise RuntimeError("AuditLog entries are immutable and cannot be deleted.")

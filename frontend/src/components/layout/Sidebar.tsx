@@ -4,13 +4,16 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity,
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   FileText,
   FlaskConical,
   LayoutDashboard,
   LogIn,
+  MailPlus,
   Settings,
+  UserCheck,
   Users,
   X,
 } from "lucide-react";
@@ -19,7 +22,10 @@ import { cn } from "@/lib/cn";
 export const NAV_ITEMS = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
   { href: "/patients", label: "Patients", icon: Users },
+  { href: "/patients/profile", label: "My Profile", icon: UserCheck },
+  { href: "/invitations", label: "Invitations", icon: MailPlus },
   { href: "/records", label: "Medical Records", icon: FileText },
+  { href: "/catalogue", label: "Test Catalogue", icon: BookOpen },
   { href: "/analytics", label: "Lab Analytics", icon: Activity },
   { href: "/settings", label: "Settings", icon: Settings },
 ] as const;
@@ -122,14 +128,14 @@ export function Sidebar({
         <Link
           href="/login"
           onClick={isMobile ? onCloseMobile : undefined}
-          title={collapsed && !isMobile ? "Login Preview" : undefined}
+          title={collapsed && !isMobile ? "Sign In" : undefined}
           className={cn(
             "flex items-center gap-3 rounded-lg px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900",
             collapsed && !isMobile && "justify-center px-2",
           )}
         >
           <LogIn className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
-          {(!collapsed || isMobile) && <span>Login Screen Preview</span>}
+          {(!collapsed || isMobile) && <span>Sign In / Auth</span>}
         </Link>
       </div>
     </div>

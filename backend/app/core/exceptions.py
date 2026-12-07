@@ -5,6 +5,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.core.config import get_settings
+from app.core.cookies import clear_auth_cookies
 from app.core.logging import get_logger, request_id_ctx
 
 logger = get_logger(__name__)
@@ -18,11 +20,15 @@ class AppError(Exception):
         message: str,
         status_code: int = status.HTTP_400_BAD_REQUEST,
         error_code: str = "application_error",
+        headers: dict[str, str] | None = None,
+        clear_cookies: bool = False,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.error_code = error_code
+        self.headers = headers
+        self.clear_cookies = clear_cookies
 
 
 def _build_error_payload(
@@ -50,10 +56,14 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
-        return JSONResponse(
+        json_response = JSONResponse(
             status_code=exc.status_code,
             content=_build_error_payload(exc.error_code, exc.message),
+            headers=exc.headers,
         )
+        if exc.clear_cookies:
+            clear_auth_cookies(json_response, settings=get_settings())
+        return json_response
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_exception(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -61,6 +71,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=exc.status_code,
             content=_build_error_payload(f"http_{exc.status_code}", message),
+            headers=exc.headers,
         )
 
     @app.exception_handler(RequestValidationError)

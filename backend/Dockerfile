@@ -6,6 +6,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng && \
+    rm -rf /var/lib/apt/lists/*
+
 RUN groupadd --gid 10001 labsense && \
     useradd --uid 10001 --gid labsense --create-home labsense
 
@@ -16,7 +20,9 @@ COPY alembic.ini ./
 COPY alembic ./alembic
 COPY app ./app
 
-RUN chown -R labsense:labsense /app
+RUN mkdir -p /var/lib/labsense/private_documents && \
+    chown -R labsense:labsense /app /var/lib/labsense && \
+    chmod 700 /var/lib/labsense/private_documents
 USER labsense
 
 EXPOSE 8000

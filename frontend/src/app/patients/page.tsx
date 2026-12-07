@@ -1,7 +1,9 @@
 "use client";
 
+import Link from "next/link";
 import { useMemo, useState } from "react";
-import { Search } from "lucide-react";
+import { Building2, MailPlus, Search, ShieldCheck, UserCheck } from "lucide-react";
+import { useTenantContext } from "@/components/providers/TenantContext";
 import { Badge } from "@/components/ui/Badge";
 import { Card } from "@/components/ui/Card";
 import { SyntheticNotice } from "@/components/ui/SyntheticNotice";
@@ -20,6 +22,7 @@ function consentBadgeVariant(status: SyntheticPatientRecord["consentStatus"]) {
 }
 
 export default function PatientsPage() {
+  const { activeOrganization, user } = useTenantContext();
   const [query, setQuery] = useState("");
   const [consentFilter, setConsentFilter] = useState<string>("all");
 
@@ -37,6 +40,45 @@ export default function PatientsPage() {
   return (
     <div className="space-y-6">
       <SyntheticNotice compact />
+
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+        <div className="flex items-center gap-2">
+          <Building2 className="h-4 w-4 text-teal-700" aria-hidden="true" />
+          {activeOrganization ? (
+            <span>
+              Active Organization Context:{" "}
+              <strong className="font-semibold text-slate-900">
+                {activeOrganization.name}
+              </strong>{" "}
+              ({activeOrganization.membership_role})
+            </span>
+          ) : user ? (
+            <span>Authenticated without an active organization membership.</span>
+          ) : (
+            <span>Viewing synthetic demonstration data only (no backend patient records loaded).</span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <Link
+            href="/patients/profile"
+            className="inline-flex items-center gap-1 font-medium text-blue-600 hover:underline"
+          >
+            <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            My Profile
+          </Link>
+          <Link
+            href="/invitations/accept"
+            className="inline-flex items-center gap-1 font-medium text-blue-600 hover:underline"
+          >
+            <MailPlus className="h-3.5 w-3.5" aria-hidden="true" />
+            Accept Invitation
+          </Link>
+          <span className="inline-flex items-center gap-1.5 text-teal-800">
+            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            Backend consent &amp; tenant isolation enforced
+          </span>
+        </div>
+      </div>
 
       <Card className="p-5">
         <div className="flex flex-col gap-3 border-b border-slate-100 pb-4 sm:flex-row sm:items-center sm:justify-between">

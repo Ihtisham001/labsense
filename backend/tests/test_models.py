@@ -14,6 +14,12 @@ def test_expected_tables_registered(db_session: Session) -> None:
     table_names = set(inspector.get_table_names())
     expected = {
         "users",
+        "auth_sessions",
+        "refresh_tokens",
+        "organizations",
+        "organization_memberships",
+        "patient_organizations",
+        "patient_invitations",
         "patients",
         "patient_consents",
         "medical_documents",

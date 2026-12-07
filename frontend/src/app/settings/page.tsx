@@ -75,9 +75,9 @@ export default function SettingsPage() {
             <li className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-2">
                 <KeyRound className="h-4 w-4 text-slate-400" aria-hidden="true" />
-                OIDC / JWT Authentication &amp; RBAC
+                JWT + Argon2id Authentication &amp; RBAC
               </span>
-              <Badge variant="info">Milestone 2</Badge>
+              <Badge variant="normal">Active</Badge>
             </li>
             <li className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-2">
@@ -89,9 +89,9 @@ export default function SettingsPage() {
             <li className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-slate-400" aria-hidden="true" />
-                Consent Enforcement &amp; Immutable Audit Logs
+                Tenant Isolation, Consent Enforcement &amp; Audit Logs
               </span>
-              <Badge variant="normal">Schema Ready</Badge>
+              <Badge variant="normal">Active</Badge>
             </li>
           </ul>
         </Card>

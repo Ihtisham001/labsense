@@ -43,7 +43,8 @@ def create_app() -> FastAPI:
         version=settings.app_version,
         description=(
             "LabSense Intelligent Patient Records & Laboratory Analytics Platform API. "
-            "Authentication and clinical record CRUD are planned for subsequent milestones."
+            "Authentication and RBAC foundation are active; clinical record CRUD and "
+            "consent enforcement are scheduled for subsequent milestones."
         ),
         lifespan=lifespan,
     )
@@ -53,7 +54,13 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-Request-ID",
+            "X-CSRF-Token",
+            "X-Organization-ID",
+        ],
     )
 
     @app.middleware("http")

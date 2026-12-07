@@ -24,8 +24,10 @@ class SystemInfoResponse(BaseModel):
     service: str
     environment: str
     authentication_status: str = Field(
-        default="not_implemented_future_milestone",
-        description="Authentication and RBAC enforcement are scheduled for a subsequent milestone.",
+        default="jwt_argon2_active_rbac_foundation",
+        description=(
+            "JWT/Argon2id authentication active; patient consent enforcement is scheduled next."
+        ),
     )
     clinical_disclaimer: str = Field(
         default=(

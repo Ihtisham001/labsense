@@ -2,15 +2,33 @@
 
 Healthcare information is treated as sensitive personal data (SPDI / health data). All development and testing during Phase 1 uses **exclusively synthetic data**.
 
-## 1. Role-Based Access Control (RBAC)
-Four core roles are modeled in `app/models/user.py`:
-- `patient` — Read-only access to own records, reports, and consent management.
-- `doctor` — Read/review access limited to patients with active, unrevoked `patient_consents`.
-- `lab_technician` — Ingestion, OCR verification, and data-quality validation access.
-- `admin` — System configuration and audit log oversight without unrestricted PHI browsing.
+## 1. Multi-Tenant RBAC & Organization Isolation (Milestone 02B)
+Global platform roles (`UserRole` in `app/models/user.py`) govern platform-level actions (e.g. only `ADMIN` may create tenant organizations):
+- `ADMIN` (`admin`) — Platform-level configuration and organization provisioning.
+- `LABORATORY_STAFF` (`laboratory_staff`), `DOCTOR` (`doctor`), `PATIENT` (`patient`) — Platform identities; global roles never grant cross-tenant or patient-record access on their own.
 
-## 2. Consent & Revocation Enforcement
-Every clinical read, analytics aggregation, or AI-summary request will validate an active record in `patient_consents` matching `(patient_id, actor_user_id, purpose)` where `status = 'granted'` and `expires_at` is null or in the future. Revoking consent records `revoked_at` and immediately blocks subsequent non-emergency access.
+Organization-scoped roles (`OrganizationRole` in `app/models/organization.py`) govern tenant actions via `organization_memberships`:
+- `ORG_ADMIN` (`org_admin`) — Manage tenant memberships and clinical/lab operational workflows within their active organization.
+- `DOCTOR` (`doctor`) — Review authorized patient summaries and manage clinical consents within their active organization.
+- `LABORATORY_STAFF` (`laboratory_staff`) — Link patients, validate lab workflows, and manage consents within their active organization.
+- `VIEWER` (`viewer`) — Least-privilege tenant metadata visibility; blocked from clinical patient summaries even when consent exists.
+
+> **Fail-Closed Tenant Isolation & Patient Association:** Server-side authorization (`app/services/authorization_service.py`) validates organization status (`ACTIVE`), active membership (`ACTIVE`), and org-level role before accessing any tenant resource. Missing, malformed, or cross-tenant organization IDs fail closed with `403`/`400` and emit audit entries without disclosing whether another tenant's patient or consent record exists. Raw UUID patient linking (`POST /api/v1/organizations/{organization_id}/patients`) fails closed (`403 patient_identity_verification_required`) until a verified patient onboarding workflow is implemented.
+
+## 2. Consent Lifecycle & 6-Step Authorization Flow
+Before permitting access to patient clinical data, `authorize_patient_clinical_access` enforces all six checks in order:
+1. Authenticated active user with valid unrevoked `auth_sessions` record.
+2. Active organization membership in the target active organization.
+3. Permitted organization-level role for the operation.
+4. Active `patient_organizations` link connecting the patient to that organization.
+5. Active `patient_consents` row matching `(patient_id, organization_id, purpose)` where `status = 'granted'` and `expires_at` is null or in the future. Expired grants transition to `EXPIRED`, emit `consent.expired` to `audit_logs`, and deny access at check time regardless of stored status.
+6. Operation-level role check (`VIEWER` blocked from clinical reads and consent listing).
+
+**Consent Authority & Representative Policy:**
+- Only the authenticated owning patient (`patient.user_id == current_user.id`) may grant (`POST /api/v1/patients/{patient_id}/consents`) or revoke (`POST /api/v1/consents/{consent_id}/revoke`) consent.
+- Organization administrators, doctors, and laboratory staff cannot grant or revoke patient consent on a patient's behalf.
+- Legal representative / guardian delegation is not yet implemented and is explicitly rejected (`403 consent_authorization_denied`) rather than silently allowed.
+- Consents are never auto-created at registration; revoking a consent immediately blocks subsequent protected access.
 
 ## 3. Encryption in Transit & at Rest
 - **In Transit:** Enforce TLS 1.2+ / TLS 1.3 via reverse proxy / ingress controller (`HTTPS` only, HSTS enabled, strict CORS allowlists).
@@ -19,16 +37,74 @@ Every clinical read, analytics aggregation, or AI-summary request will validate 
   - Object storage server-side encryption with customer-managed KMS keys (`SSE-KMS`), tracked per object via `medical_documents.encryption_key_id`.
 
 ## 4. Audit Logging & Zero-PHI Application Logs
-- Application JSON logs (`app/core/logging.py`) include `request_id` correlation and automatically redact sensitive field names (`patient_name`, `full_name`, `dob`, `aadhaar`, `email`, `phone`, `token`, `password`).
-- Sensitive data reads, exports, consent mutations, and document accesses will emit immutable rows to `audit_logs`.
+- Application JSON logs (`app/core/logging.py`) include `request_id` correlation and automatically redact sensitive field names (`patient_name`, `full_name`, `dob`, `aadhaar`, `email`, `phone`, `token`, `access_token`, `refresh_token`, `csrf_token`, `x-csrf-token`, `authorization`, `password`, `password_hash`, `secret`, `jwt_secret`).
+- Sensitive events (`organization.created`, `organization.membership_changed`, `consent.granted`, `consent.revoked`, `consent.expired`, `patient.clinical_access`, `authz.*_denied`, and `auth.*`) emit rows to `audit_logs` with `organization_id` context and without PHI or credentials.
+- **Audit Immutability Controls & Limitations:** Application APIs expose no update/delete endpoints for `audit_logs`, and SQLAlchemy `before_update`/`before_delete` hooks block ORM-level mutations. However, **ORM hooks alone do not provide complete immutability** (bulk SQL `UPDATE`/`DELETE` or privileged DB connections bypass ORM events). Production PostgreSQL deployments must execute `REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs FROM <app_role>;` and install a `BEFORE UPDATE OR DELETE` trigger raising an exception.
 
-## 5. Secure Document Access
-- Document payloads are never stored in PostgreSQL and never served from public static buckets.
-- Upload and download flows (Milestone 3) will validate MIME type, enforce size limits, compute SHA-256 checksums, scan files for malware, and issue short-lived (e.g. 60–120s) presigned URLs.
+## 4a. Patient Onboarding, Profile Privacy & Invitation Delivery (Milestone 03A)
+- **Single Profile Invariant:** Registration (`POST /api/v1/auth/register`) creates one `Patient` profile (`unique(user_id)`), and logins never duplicate profiles.
+- **Patient Profile Ownership:** Patients manage their own demographics/contacts via `GET/PUT /api/v1/patients/me`. Organization admins, doctors, and lab staff cannot modify patient-owned profile fields or browse unrestricted patient lists.
+- **Channel-Verified Invitations:** `patient_invitations` stores only SHA-256 hashes of `invitation_token` and `verification_code`. Acceptance requires an authenticated `PATIENT` account, valid token + channel verification code (brute-force capped at `INVITATION_MAX_VERIFICATION_ATTEMPTS`), and verified contact match (`current_user.email` for email, `patient.phone_number` for SMS), and never automatically grants clinical consent.
+- **Production Delivery Requirements:** In `development`/`test`, `LocalDevMailboxDeliveryProvider` isolates simulated dispatches without logging tokens or returning them in invitation creation responses. In `staging`/`production`, `local_dev_mailbox` is blocked at startup and invitation creation fails closed (`503`) until a production SMTP/SES/Twilio provider with verified DKIM/SPF/TLS and phone OTP verification is integrated.
 
-## 6. Session Management (Milestone 2 Plan)
-- Short-lived access tokens paired with HTTP-only, `Secure`, `SameSite=Lax` refresh tokens with rotation and server-side revocation list (backed by Redis).
-- Idle session timeouts and explicit logout revocation for clinical workstations.
+## 5. Secure Document Access & Limitations (Milestone 03B / 03B.1)
+- Document payloads are never stored in PostgreSQL and never served from public static directories or predictable paths.
+- Upload ingestion (`app/core/file_validation.py`) reads bounded upload streams up to `DOCUMENT_MAX_FILE_SIZE_BYTES`, enforces per-organization document count/byte quotas (`DOCUMENT_ORG_MAX_COUNT`, `DOCUMENT_ORG_MAX_TOTAL_BYTES` across active and archived rows so archiving cannot bypass quotas), applies per-actor/IP upload rate limits (`DOCUMENT_UPLOAD_RATE_LIMIT_MAX` / `DOCUMENT_UPLOAD_RATE_LIMIT_WINDOW_SECONDS`), sanitizes filenames, enforces magic-byte signature verification (`%PDF-`, JPEG `\xff\xd8\xff`, PNG `\x89PNG\r\n\x1a\n`), rejects empty/oversized/executable/HTML/SVG/mismatched files, verifies declared Content-Type matches detected bytes, and records SHA-256 digests.
+- Storage backend (`app/core/storage.py`) writes private objects atomically (`.tmp_*` cleanup even on interrupted uploads/`BaseException`) with randomized keys, strict path-traversal checks, and `0700`/`0600` (`0400` archived) permissions in local dev/test while failing closed (`503 document_storage_unconfigured`) in staging/production (also prohibiting `/tmp` local storage in staging/prod) until SSE-KMS S3-compatible storage is connected.
+- Authorization, tenant isolation, and active consent (`authorize_patient_clinical_access`) gate all organization document endpoints, failing uniformly with HTTP `403` and recording `document_access_denied`, `document_uploaded`, `document_viewed`, `document_downloaded`, `document_archived`, and `document_upload_rejected` audit events cleanly without logging document bytes or sensitive filenames.
+- **Sandboxed Previews & Attachment Downloads:** Previews stream from `GET /api/v1/documents/{document_id}/preview` with `Content-Security-Policy: default-src 'none'; sandbox; script-src 'none'; object-src 'none'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Cross-Origin-Resource-Policy: same-origin`, and `X-Content-Type-Options: nosniff`; the frontend renders PDFs exclusively inside `<iframe sandbox="">` (`referrerPolicy="no-referrer"`) and revokes `blob:` object URLs on close and unmount. Downloads enforce `Content-Disposition: attachment` and safe cache/CSP headers.
+- **Malware & Rate-Limit Limitations:** Magic-byte and MIME inspection do **not** scan for viruses, embedded macros, or PDF exploits and cannot guarantee a file is harmless. Uploaded PDFs and images must always be treated as untrusted input, and production deployments must integrate asynchronous malware scanning (e.g., ClamAV / cloud AV quarantine) alongside distributed Redis-backed rate limiting across workers/instances.
+
+## 5a. OCR Processing & Human Verification Controls (Milestone 04A / 04A.1 / 04A.2)
+- **Zero External Medical APIs:** PDF text extraction (`PyMuPDF`) and optical character recognition (`Tesseract` + `Pillow`) run strictly inside the isolated LabSense backend without transmitting PHI to external services or cloud LLMs.
+- **Resource & Integrity Bounds:** Before OCR execution, stored file bytes are re-verified against `medical_documents.sha256_checksum`; PDFs enforce `OCR_MAX_PAGES` (default 20), image rasterization enforces `OCR_MAX_IMAGE_PIXELS` and `OCR_MAX_IMAGE_DIMENSION`, execution enforces `OCR_JOB_TIMEOUT_SECONDS`, concurrent `POST /process` requests acquire a `SELECT ... FOR UPDATE` document lock + `uq_doc_proc_jobs_active_document` partial unique index (`409`), and retries are bounded by `OCR_MAX_RETRIES`.
+- **Execution-Time Consent & Membership Re-Verification:** Because queuing and execution are asynchronous, the OCR worker persists `document_processing_jobs.purpose` and re-verifies requesting user active status, active organization membership, active `PatientOrganization` association, active non-expired `PatientConsent`, and non-archived document status **both before opening stored bytes/running OCR and immediately before committing extracted text/candidates**. Revoked consent or membership fails closed (`status=failed`, `error_code=consent_or_access_revoked`, zero `extracted_text`, zero persisted candidates) and records `ocr_access_denied` + `ocr_processing_failed` audit events.
+- **Reprocessing History & Edit Preservation:** On `force_reprocess=true`, previously `approved`, `rejected`, clinician-`edited` (unapproved), and identical `pending` candidates are all preserved safely without deletion or duplicate creation (`(page_number, source_text)` deduplication), preserving job/candidate audit lineage while recording `inserted_candidate_count`.
+- **Authorization & Audit Isolation:** Processing triggering (`POST /process`, `GET /processing`) allows `{ORG_ADMIN, DOCTOR, LABORATORY_STAFF}`, while **clinical candidate editing, approval, and rejection are restricted strictly to `{DOCTOR, LABORATORY_STAFF}`** (`ORG_ADMIN`, `VIEWER`, and `PATIENT` blocked with `403 ocr_access_denied`). Patients have read-only access solely to their own documents' processing status and results. Archived documents and missing/corrupted files fail closed (`404`). Application logs redact extracted clinical text (`source_text`, `extracted_text`, `test_name_original`, `result_value_original`), and `audit_logs` records `ocr_processing_requested`, `ocr_processing_completed`, `ocr_processing_failed`, `ocr_candidate_edited`, `ocr_candidate_approved`, `ocr_candidate_rejected`, and `ocr_access_denied` without PHI values.
+- **No Auto-Confirmation & Multi-Report Approval:** `ocr_confidence` (Tesseract word mean) and heuristic `parser_confidence` are tracked separately and are **not** medically validated probabilities. Concurrent approvals enforce row locking (`SELECT ... FOR UPDATE`), `uq_laboratory_reports_doc_org_code` on `(document_id, organization_id, report_code)` (supporting multiple distinct laboratory reports from one multi-section document while preventing duplicate default reports), and `UNIQUE(source_candidate_id)`. Single-node `LocalThreadPoolProcessingDispatcher` is a development/single-instance worker pool and must be replaced with Celery + Redis in multi-replica production deployments (`OCR_PROCESSING_BACKEND=celery_unconfigured` fails closed in staging/prod).
+- **Evaluation & Validation Caveat:** `tests/synthetic_ocr_eval_dataset.py` measures **only deterministic parser accuracy on clean synthetic text**, which differs materially from Tesseract `ocr_confidence`, end-to-end raster OCR accuracy, and **unmeasured real-world clinical accuracy**. Clinical readiness requires future evaluation on a properly de-identified real-world dataset covering skewed/low-DPI scans, stamps/multi-column layouts, CER/WER, clinician-adjudicated precision/recall/omission metrics, and empirical confidence calibration.
+
+## 5b. Test Catalogue & Unit Standardization Controls (Milestone 04B)
+- **No Auto-Confirmed Canonical Mappings or Invented Ranges:** Alias suggestions (`suggested_parameter_id`, `mapping_status`, `mapping_confidence`, `mapping_rationale`) never overwrite `test_name_original` or auto-bind `mapped_parameter_id`. Ambiguous aliases (e.g., `Blood Sugar`, `Cholesterol`, `Bilirubin`) fail into `needs_manual_review` rather than guessing one target, and clinical mapping confirmation (`POST /api/v1/extracted-results/{candidate_id}/mapping`) is restricted strictly to `{DOCTOR, LABORATORY_STAFF}`.
+- **Analyte-Specific Unit Conversion & Provenance:** Numeric conversions apply **only** when the clinician explicitly opts in AND an active analyte-specific `unit_conversion_rules` entry exists (`qualitative` results and missing original units fail closed with HTTP `400`). Confirmed `test_results` always retain verbatim `original_value_text`, `original_numeric_value`, and `original_unit` alongside optional `standardized_numeric_value`, `standardized_unit`, and `conversion_provenance_json`.
+- **Tenant-Isolated Reference Intervals:** `lab_reference_intervals` rows are strictly scoped to `organization_id`, allow sex/age applicability without substituting for report-printed reference ranges or inventing clinical diagnostic thresholds, and restrict mutations to active `{ORG_ADMIN, DOCTOR, LABORATORY_STAFF}` members within that tenant (`catalogue_access_denied` audited on cross-tenant or patient/viewer attempts).
+
+## 5c. Longitudinal Biomarker Analytics Controls (Milestone 04C & 04C.1)
+- **Verified-Only Scope & Patient/Tenant Isolation:** `/api/v1/analytics/...` queries exclusively `test_results` rows with `is_verified = true` from non-rejected `laboratory_reports`, never exposing pending, edited, rejected, or unverified OCR candidates. Signed-in patients access solely their own multi-lab history (`/patients/me/overview` or matching `patient_id`), while organization staff require full `authorize_patient_clinical_access` consent verification and remain strictly isolated to their organization's reports.
+- **Role Distinction (`ORG_ADMIN` Analytics vs. Clinical Approval):** `ANALYTICS_CLINICAL_ROLES` permits read-only consented longitudinal analytics for `{ORG_ADMIN, DOCTOR, LABORATORY_STAFF}` (operational and quality oversight over already-verified results), whereas `OCR_CLINICAL_APPROVAL_ROLES` strictly restricts clinical result editing, sign-off, and rejection to `{DOCTOR, LABORATORY_STAFF}`. `VIEWER` is blocked from patient-level analytics even when consent exists.
+- **Configurable Non-Diagnostic Pattern & Unit Safety:** Consecutive relative-change detection (`ANALYTICS_CONSECUTIVE_CHANGE_THRESHOLD`, default `0.25`) and sparse-gap cadence detection (`ANALYTICS_SPARSE_GAP_DAYS`, default `365`) are configurable mathematical screening heuristics — never clinical thresholds — and evaluate strictly chronologically adjacent comparable points while safely skipping zero baselines and negative/non-numeric/incompatible values. Every converted measurement preserves verbatim original values/units alongside explicit `conversion_provenance` metadata, and missing/ambiguous sex, age, or laboratory metadata withholds automatic reference classification (`status="uncertain"` / `position="unclassified"`).
+- **Privacy & Redaction:** Audit metadata (`analytics_read`, `analytics_access_denied`, `patient.clinical_access`) records identifiers, operation names, and consent scopes without storing PHI or numeric results; application structured logging redacts patient/analytics fields (`mrn`, `sex`, `gender`, `raw_parameter_name`, `original_value_text`, `comparable_numeric_value`, `reference_range_text`).
+
+## 5d. Secure Longitudinal Report Generation Controls (Milestone 05A)
+- **Safe Programmatic Rendering:** PDFs are generated deterministically using PyMuPDF vector/text primitives (`app/core/report_pdf.py`) strictly over verified analytics schemas. Uploaded PDFs/images and unconfirmed OCR candidates are never executed, embedded, or rendered into generated reports.
+- **Independent Creation & Download Authorization:** Creation, history listing, metadata viewing, and PDF streaming download each enforce independent tenant, consent, and role validation (`ANALYTICS_CLINICAL_ROLES` for consented org access; `VIEWER` denied; org staff forbidden from downloading patient-owned multi-lab reports; revoked or expired consent fails closed at download time with `403 consent_required`).
+- **Private Storage & Integrity:** Generated PDFs are written atomically to private object storage with randomized opaque keys (never returned in API responses or logs), paired with `sha256_checksum` metadata and `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Content-Security-Policy: default-src 'none'; sandbox` download headers. Storage writes are cleaned up automatically if DB persistence fails, and all lifecycle events (`report_generated`, `report_viewed`, `report_downloaded`, `report_access_denied`, `report_generation_failed`) are appended to `audit_logs`.
+
+## 6. Authentication Flow, Cookie Strategy, Revocation & Rate Limits (Milestone 02A.1)
+- **Password Hashing:** Argon2id via `argon2-cffi` (`PasswordHasher`). Plaintext passwords are never persisted or logged.
+- **Anti-Enumeration Login:** Unknown emails execute a dummy Argon2id verification (`verify_dummy_password`) and return the same generic `401 invalid_credentials` response as wrong passwords or inactive accounts.
+- **HttpOnly Refresh Cookie Strategy:**
+  - Refresh tokens (`secrets.token_urlsafe(48)`) are never returned in JSON response bodies and never stored in `localStorage` or `sessionStorage`.
+  - Delivered exclusively via `HttpOnly` cookie (`labsense_refresh_token`, `Path=/api/v1/auth`, `SameSite=Lax`, `Max-Age = AUTH_REFRESH_TOKEN_EXPIRE_DAYS * 86400`, `Secure=true` automatically in `staging`/`production` and `false` on HTTP `localhost` dev).
+  - Browser clients keep short-lived JWT access tokens strictly in JavaScript memory and transparently restore sessions across page reloads via `POST /api/v1/auth/refresh` (`credentials: "include"`).
+- **CSRF & Origin Protection:**
+  - Cookie-authenticated state-changing endpoints (`POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout`) validate `Origin` / `Referer` headers (when present) against `CORS_ORIGINS` and enforce double-submit CSRF validation (`X-CSRF-Token` header matching `labsense_csrf_token` cookie via `secrets.compare_digest`).
+  - `CORSMiddleware` explicitly permits `allow_credentials=True`, `"X-CSRF-Token"` in `allow_headers`, and rejects `"*"` in `staging`/`production`.
+- **Immediate Session Revocation & Token Lifecycle:**
+  1. Login/registration creates an `auth_sessions` row (`id = session_id = token_family_id`) and a hashed `refresh_tokens` row (`SHA-256`).
+  2. JWT access tokens (`HS256`/`HS384`/`HS512`, 15-minute default TTL) embed `sid = session_id` alongside `sub`, `role`, `type="access"`, `iss`, `aud`, `iat`, `exp`, and `jti`.
+  3. Protected endpoints (`get_current_user`) validate JWT claims and query `auth_sessions` by primary key (`sid`) to verify `revoked_at IS NULL` and `expires_at > now`.
+  4. `POST /api/v1/auth/refresh` acquires a row lock (`SELECT ... FOR UPDATE`) on `refresh_tokens`, verifies session + token validity, rotates into a new refresh token + JWT + CSRF token, and marks the prior row `revoked_at` (`revocation_reason = 'rotated'`). Frontend calls deduplicate concurrent refreshes via a single-flight promise.
+  5. Replaying an already-revoked refresh token immediately revokes the entire `token_family_id` AND the `auth_sessions` row (`revocation_reason = 'reuse_detected'`), blocking all outstanding access tokens immediately.
+  6. `POST /api/v1/auth/logout` revokes both the entire refresh-token family and the `auth_sessions` row (`revocation_reason = 'logout'`) and deletes both cookies.
+- **Rate Limiting:**
+  - Configurable sliding-window limiter (`app/core/rate_limit.py`) protects `POST /register` (default 15 / 300s), `POST /login` (default 20 / 60s), and `POST /refresh` (default 30 / 60s), returning HTTP `429` with `Retry-After` and `X-RateLimit-*` headers.
+  - Rate-limit keys and warning logs use a truncated SHA-256 client IP hash (`client_key_hash`), never raw credentials or emails. `TRUST_PROXY_HEADERS` defaults to `false`.
+- **Production Requirements & Remaining Limitations:**
+  - **Distributed Rate Limiting:** The current rate limiter is in-process memory; multi-worker (`uvicorn --workers > 1`) or multi-replica deployments must swap in a Redis-backed limiter (Redis dependency planned alongside Milestone 3 Celery workers).
+  - **PostgreSQL Session Check Trade-off:** Checking `auth_sessions` on every authenticated request guarantees immediate logout/replay revocation without Redis, at the cost of one primary-key DB lookup per protected API request.
+  - **Production Cookie & TLS Requirements:** Production must serve frontend and API over `HTTPS` (`AUTH_COOKIE_SECURE=true`), configure strict `CORS_ORIGINS`, set a >=32-char random `AUTH_JWT_SECRET`, and configure `AUTH_COOKIE_DOMAIN` if frontend and API are on separate subdomains under one parent domain (or serve behind a shared reverse proxy).
+  - **Account Recovery & MFA:** Account lockout, email verification, MFA, and password-reset flows remain scheduled for future hardening; clinical `patient_consents` enforcement is scheduled for Milestone 02B.
 
 ## 7. Data Retention & Deletion Policies
 - `medical_documents.retention_until` and `patients.deleted_at` support configurable statutory retention schedules.

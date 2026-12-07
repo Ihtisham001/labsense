@@ -2,12 +2,31 @@
 
 import enum
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import BigInteger, DateTime, Enum, ForeignKey, String, Uuid
+from sqlalchemy import BigInteger, Date, DateTime, Enum, ForeignKey, Index, String, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+
+
+class DocumentCategory(enum.StrEnum):
+    """Supported Milestone 03B medical document categories."""
+
+    LABORATORY_REPORT = "laboratory_report"
+    BLOOD_TEST_REPORT = "blood_test_report"
+    RADIOLOGY_REPORT = "radiology_report"
+    PRESCRIPTION = "prescription"
+    DISCHARGE_SUMMARY = "discharge_summary"
+    MEDICAL_HISTORY = "medical_history"
+    OTHER = "other"
+
+
+class DocumentStatus(enum.StrEnum):
+    """Lifecycle visibility status for stored medical documents."""
+
+    ACTIVE = "active"
+    ARCHIVED = "archived"
 
 
 class DocumentType(enum.StrEnum):
@@ -37,6 +56,21 @@ class MedicalDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
 
     __tablename__ = "medical_documents"
+    __table_args__ = (
+        Index(
+            "ix_medical_documents_org_patient_status_created",
+            "organization_id",
+            "patient_id",
+            "document_status",
+            "created_at",
+        ),
+        Index(
+            "ix_medical_documents_patient_status_created",
+            "patient_id",
+            "document_status",
+            "created_at",
+        ),
+    )
 
     patient_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -44,9 +78,16 @@ class MedicalDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
         nullable=False,
     )
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=True,
+    )
     uploaded_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
+        index=True,
         nullable=True,
     )
     document_type: Mapped[DocumentType] = mapped_column(
@@ -54,6 +95,27 @@ class MedicalDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         default=DocumentType.LAB_REPORT,
     )
+    document_category: Mapped[DocumentCategory] = mapped_column(
+        Enum(DocumentCategory, name="document_category", native_enum=False),
+        index=True,
+        nullable=False,
+        default=DocumentCategory.OTHER,
+    )
+    description: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    document_date: Mapped[date | None] = mapped_column(Date, index=True, nullable=True)
+    document_status: Mapped[DocumentStatus] = mapped_column(
+        Enum(DocumentStatus, name="document_status", native_enum=False),
+        index=True,
+        nullable=False,
+        default=DocumentStatus.ACTIVE,
+    )
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    archive_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(120), nullable=False)
     file_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
