@@ -1,5 +1,6 @@
 """Alembic migration environment configured from LabSense application settings."""
 
+import os
 from logging.config import fileConfig
 
 from alembic import context
@@ -14,7 +15,12 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.database_url)
+migration_url = (
+    (os.environ.get("MIGRATION_DATABASE_URL") or "").strip()
+    or (os.environ.get("ADMIN_DATABASE_URL") or "").strip()
+    or settings.database_url
+)
+config.set_main_option("sqlalchemy.url", migration_url)
 
 target_metadata = Base.metadata
 

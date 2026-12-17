@@ -1,0 +1,26 @@
+title = "LabSense Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclude generated environments and verified synthetic test/CI fixtures only"
+paths = [
+  '''^\.?venv/''',
+  '''^backend/\.venv/''',
+  '''^frontend/node_modules/''',
+  '''^frontend/\.next/''',
+  '''^\.ruff_cache/''',
+  '''^\.pytest_cache/''',
+]
+regexes = [
+  '''ci-synthetic-validation-[a-z0-9-]+''',
+  '''prod-secret-key-with-at-least-32-characters-01''',
+  '''a-very-strong-(?:production|mfa-encryption)-secret-06[a0-9-]+''',
+  '''(?:primary|rotated)-mfa-aes-gcm-secret-key-k[12]-32chars''',
+  '''wrong-key-of-sufficient-length-32ch''',
+  '''06f3-test-mfa-encryption-key-32-chars''',
+  '''idem-key-123456''',
+  '''jwt-fresh-after-401''',
+  '''stg-rehearsal-[a-z0-9-]+''',
+]

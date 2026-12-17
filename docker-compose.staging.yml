@@ -1,0 +1,212 @@
+# Hardened Staging Deployment Overlay (Milestone 06E.2)
+# Usage:
+#   docker compose --profile security -f docker-compose.yml -f docker-compose.staging.yml up -d --wait
+# Notice:
+# - PostgreSQL, Redis, ClamAV, Celery Worker, and Celery Beat expose ZERO public host ports.
+# - Backend and Frontend bind strictly to 127.0.0.1 for local TLS reverse-proxy termination.
+# - Never uses hardcoded dev secrets in staging/prod; configure runtime values or AWS Secrets Manager.
+
+services:
+  postgres:
+    ports: !reset []
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+
+  redis:
+    ports: !reset []
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  clamav:
+    profiles: ["security"]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 2048M
+
+  backend:
+    image: labsense-backend:${IMAGE_TAG:-staging}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports: !override
+      - "127.0.0.1:${BACKEND_PORT:-8010}:8000"
+    environment:
+      DATABASE_URL: ${STAGING_DATABASE_URL:-postgresql+psycopg://${APP_DB_USER:-labsense_app}:${APP_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-labsense_db}}
+      CELERY_BROKER_URL: ${STAGING_CELERY_BROKER_URL:-redis://redis:6379/0}
+      RATE_LIMIT_REDIS_URL: ${STAGING_RATE_LIMIT_REDIS_URL:-redis://redis:6379/0}
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      SECRETS_PROVIDER: ${SECRETS_PROVIDER:-env}
+      AWS_SECRETS_MANAGER_SECRET_ID: ${AWS_SECRETS_MANAGER_SECRET_ID:-}
+      AWS_SECRETS_MANAGER_REGION: ${AWS_SECRETS_MANAGER_REGION:-ap-south-1}
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-}
+      AUTH_MFA_ENCRYPTION_KEY_ID: ${AUTH_MFA_ENCRYPTION_KEY_ID:-k1}
+      AUTH_MFA_ENCRYPTION_KEY: ${AUTH_MFA_ENCRYPTION_KEY:-}
+      AUTH_MFA_REQUIRE_PASSWORD_ON_ENROLL: ${AUTH_MFA_REQUIRE_PASSWORD_ON_ENROLL:-true}
+      INTEGRATION_SECRET_ENCRYPTION_KEY: ${INTEGRATION_SECRET_ENCRYPTION_KEY:-}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY_ID: ${INBOUND_QUARANTINE_ENCRYPTION_KEY_ID:-qk1}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY: ${INBOUND_QUARANTINE_ENCRYPTION_KEY:-}
+      INTEGRATION_ALLOW_SANDBOX_URLS: "false"
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
+      OCR_PROCESSING_BACKEND: ${OCR_PROCESSING_BACKEND:-celery_redis}
+      MALWARE_SCANNER_BACKEND: ${MALWARE_SCANNER_BACKEND:-clamav}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
+      AUTH_REQUIRE_VERIFIED_EMAIL: ${AUTH_REQUIRE_VERIFIED_EMAIL:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://staging.labsense.internal}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-https://staging.labsense.internal}
+      INTEGRATION_ALLOWED_REDIRECT_URIS: ${INTEGRATION_ALLOWED_REDIRECT_URIS:-https://staging.labsense.internal/integrations/callback}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      MIGRATION_DATABASE_URL: ${STAGING_MIGRATION_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-labsense_user}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-labsense_db}}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-smtp}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      INVITATION_DELIVERY_PROVIDER: ${INVITATION_DELIVERY_PROVIDER:-email}
+      INVITATION_ALLOW_SMS_CHANNEL: ${INVITATION_ALLOW_SMS_CHANNEL:-false}
+      INVITATION_REQUIRE_VERIFIED_PHONE: ${INVITATION_REQUIRE_VERIFIED_PHONE:-true}
+      DOCUMENT_STORAGE_ENDPOINT_URL: ${DOCUMENT_STORAGE_ENDPOINT_URL:-}
+      DOCUMENT_STORAGE_REGION: ${DOCUMENT_STORAGE_REGION:-ap-south-1}
+      DOCUMENT_STORAGE_ACCESS_KEY_ID: ${DOCUMENT_STORAGE_ACCESS_KEY_ID:-}
+      DOCUMENT_STORAGE_SECRET_ACCESS_KEY: ${DOCUMENT_STORAGE_SECRET_ACCESS_KEY:-}
+      DOCUMENT_STORAGE_USE_IAM_ROLE: ${DOCUMENT_STORAGE_USE_IAM_ROLE:-false}
+      DOCUMENT_STORAGE_SSE_ALGORITHM: ${DOCUMENT_STORAGE_SSE_ALGORITHM:-aws:kms}
+      DOCUMENT_STORAGE_KMS_KEY_ID: ${DOCUMENT_STORAGE_KMS_KEY_ID:-}
+      DOCUMENT_STORAGE_REQUIRE_KMS: ${DOCUMENT_STORAGE_REQUIRE_KMS:-false}
+      DOCUMENT_STORAGE_FORCE_PATH_STYLE: ${DOCUMENT_STORAGE_FORCE_PATH_STYLE:-true}
+      DB_ALLOW_INSECURE_TRANSPORT: ${DB_ALLOW_INSECURE_TRANSPORT:-false}
+      REDIS_ALLOW_INSECURE_TRANSPORT: ${REDIS_ALLOW_INSECURE_TRANSPORT:-false}
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+
+  celery-worker:
+    image: labsense-backend:${IMAGE_TAG:-staging}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATABASE_URL: ${STAGING_DATABASE_URL:-postgresql+psycopg://${APP_DB_USER:-labsense_app}:${APP_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-labsense_db}}
+      CELERY_BROKER_URL: ${STAGING_CELERY_BROKER_URL:-redis://redis:6379/0}
+      RATE_LIMIT_REDIS_URL: ${STAGING_RATE_LIMIT_REDIS_URL:-redis://redis:6379/0}
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      SECRETS_PROVIDER: ${SECRETS_PROVIDER:-env}
+      AWS_SECRETS_MANAGER_SECRET_ID: ${AWS_SECRETS_MANAGER_SECRET_ID:-}
+      AWS_SECRETS_MANAGER_REGION: ${AWS_SECRETS_MANAGER_REGION:-ap-south-1}
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-}
+      AUTH_MFA_ENCRYPTION_KEY_ID: ${AUTH_MFA_ENCRYPTION_KEY_ID:-k1}
+      AUTH_MFA_ENCRYPTION_KEY: ${AUTH_MFA_ENCRYPTION_KEY:-}
+      AUTH_MFA_REQUIRE_PASSWORD_ON_ENROLL: ${AUTH_MFA_REQUIRE_PASSWORD_ON_ENROLL:-true}
+      INTEGRATION_SECRET_ENCRYPTION_KEY: ${INTEGRATION_SECRET_ENCRYPTION_KEY:-}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY_ID: ${INBOUND_QUARANTINE_ENCRYPTION_KEY_ID:-qk1}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY: ${INBOUND_QUARANTINE_ENCRYPTION_KEY:-}
+      INTEGRATION_ALLOW_SANDBOX_URLS: "false"
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
+      OCR_PROCESSING_BACKEND: ${OCR_PROCESSING_BACKEND:-celery_redis}
+      MALWARE_SCANNER_BACKEND: ${MALWARE_SCANNER_BACKEND:-clamav}
+      DOCUMENT_STORAGE_ENDPOINT_URL: ${DOCUMENT_STORAGE_ENDPOINT_URL:-}
+      DOCUMENT_STORAGE_REGION: ${DOCUMENT_STORAGE_REGION:-ap-south-1}
+      DOCUMENT_STORAGE_ACCESS_KEY_ID: ${DOCUMENT_STORAGE_ACCESS_KEY_ID:-}
+      DOCUMENT_STORAGE_SECRET_ACCESS_KEY: ${DOCUMENT_STORAGE_SECRET_ACCESS_KEY:-}
+      DOCUMENT_STORAGE_USE_IAM_ROLE: ${DOCUMENT_STORAGE_USE_IAM_ROLE:-false}
+      DOCUMENT_STORAGE_SSE_ALGORITHM: ${DOCUMENT_STORAGE_SSE_ALGORITHM:-aws:kms}
+      DOCUMENT_STORAGE_KMS_KEY_ID: ${DOCUMENT_STORAGE_KMS_KEY_ID:-}
+      DOCUMENT_STORAGE_REQUIRE_KMS: ${DOCUMENT_STORAGE_REQUIRE_KMS:-false}
+      DOCUMENT_STORAGE_FORCE_PATH_STYLE: ${DOCUMENT_STORAGE_FORCE_PATH_STYLE:-true}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-https://staging.labsense.internal}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-smtp}
+      SMTP_HOST: ${SMTP_HOST:-}
+      INVITATION_DELIVERY_PROVIDER: ${INVITATION_DELIVERY_PROVIDER:-email}
+      INVITATION_ALLOW_SMS_CHANNEL: ${INVITATION_ALLOW_SMS_CHANNEL:-false}
+      INVITATION_REQUIRE_VERIFIED_PHONE: ${INVITATION_REQUIRE_VERIFIED_PHONE:-true}
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+
+  celery-beat:
+    image: labsense-backend:${IMAGE_TAG:-staging}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATABASE_URL: ${STAGING_DATABASE_URL:-postgresql+psycopg://${APP_DB_USER:-labsense_app}:${APP_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-labsense_db}}
+      CELERY_BROKER_URL: ${STAGING_CELERY_BROKER_URL:-redis://redis:6379/0}
+      RATE_LIMIT_REDIS_URL: ${STAGING_RATE_LIMIT_REDIS_URL:-redis://redis:6379/0}
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      SECRETS_PROVIDER: ${SECRETS_PROVIDER:-env}
+      AWS_SECRETS_MANAGER_SECRET_ID: ${AWS_SECRETS_MANAGER_SECRET_ID:-}
+      AWS_SECRETS_MANAGER_REGION: ${AWS_SECRETS_MANAGER_REGION:-ap-south-1}
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-}
+      AUTH_MFA_ENCRYPTION_KEY_ID: ${AUTH_MFA_ENCRYPTION_KEY_ID:-k1}
+      AUTH_MFA_ENCRYPTION_KEY: ${AUTH_MFA_ENCRYPTION_KEY:-}
+      AUTH_MFA_REQUIRE_PASSWORD_ON_ENROLL: ${AUTH_MFA_REQUIRE_PASSWORD_ON_ENROLL:-true}
+      INTEGRATION_SECRET_ENCRYPTION_KEY: ${INTEGRATION_SECRET_ENCRYPTION_KEY:-}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY_ID: ${INBOUND_QUARANTINE_ENCRYPTION_KEY_ID:-qk1}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY: ${INBOUND_QUARANTINE_ENCRYPTION_KEY:-}
+      INTEGRATION_ALLOW_SANDBOX_URLS: "false"
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
+      OCR_PROCESSING_BACKEND: ${OCR_PROCESSING_BACKEND:-celery_redis}
+      MALWARE_SCANNER_BACKEND: ${MALWARE_SCANNER_BACKEND:-clamav}
+      MALWARE_SCANNER_HOST: ${MALWARE_SCANNER_HOST:-clamav}
+      MALWARE_SCANNER_PORT: ${MALWARE_SCANNER_PORT:-3310}
+      MALWARE_SCANNER_FAIL_OPEN: ${MALWARE_SCANNER_FAIL_OPEN:-false}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-https://staging.labsense.internal}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-smtp}
+      SMTP_HOST: ${SMTP_HOST:-}
+      INVITATION_DELIVERY_PROVIDER: ${INVITATION_DELIVERY_PROVIDER:-email}
+      INVITATION_ALLOW_SMS_CHANNEL: ${INVITATION_ALLOW_SMS_CHANNEL:-false}
+      INVITATION_REQUIRE_VERIFIED_PHONE: ${INVITATION_REQUIRE_VERIFIED_PHONE:-true}
+      DOCUMENT_STORAGE_ENDPOINT_URL: ${DOCUMENT_STORAGE_ENDPOINT_URL:-}
+      DOCUMENT_STORAGE_REGION: ${DOCUMENT_STORAGE_REGION:-ap-south-1}
+      DOCUMENT_STORAGE_ACCESS_KEY_ID: ${DOCUMENT_STORAGE_ACCESS_KEY_ID:-}
+      DOCUMENT_STORAGE_SECRET_ACCESS_KEY: ${DOCUMENT_STORAGE_SECRET_ACCESS_KEY:-}
+      DOCUMENT_STORAGE_USE_IAM_ROLE: ${DOCUMENT_STORAGE_USE_IAM_ROLE:-false}
+      DOCUMENT_STORAGE_SSE_ALGORITHM: ${DOCUMENT_STORAGE_SSE_ALGORITHM:-aws:kms}
+      DOCUMENT_STORAGE_KMS_KEY_ID: ${DOCUMENT_STORAGE_KMS_KEY_ID:-}
+      DOCUMENT_STORAGE_REQUIRE_KMS: ${DOCUMENT_STORAGE_REQUIRE_KMS:-false}
+      DOCUMENT_STORAGE_FORCE_PATH_STYLE: ${DOCUMENT_STORAGE_FORCE_PATH_STYLE:-true}
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  frontend:
+    image: labsense-frontend:${IMAGE_TAG:-staging}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports: !override
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 512M

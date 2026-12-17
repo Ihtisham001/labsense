@@ -1,0 +1,63 @@
+{
+  "Version": "2012-10-17",
+  "Id": "labsense-kms-key-policy-template",
+  "Statement": [
+    {
+      "Sid": "AllowAccountRootAdministration",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::${AWS_ACCOUNT_ID}:root"
+      },
+      "Action": "kms:*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "AllowKmsKeyAdministrationWithoutDataDecryption",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "${AWS_KMS_ADMIN_ROLE_ARN}"
+      },
+      "Action": [
+        "kms:Create*",
+        "kms:Describe*",
+        "kms:Enable*",
+        "kms:List*",
+        "kms:Put*",
+        "kms:Update*",
+        "kms:Revoke*",
+        "kms:Disable*",
+        "kms:Get*",
+        "kms:Delete*",
+        "kms:TagResource",
+        "kms:UntagResource",
+        "kms:ScheduleKeyDeletion",
+        "kms:CancelKeyDeletion",
+        "kms:EnableKeyRotation"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "AllowRuntimeAppRoleCryptographicUseViaAwsServicesOnly",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "${LABSENSE_APP_RUNTIME_ROLE_ARN}"
+      },
+      "Action": [
+        "kms:Encrypt",
+        "kms:Decrypt",
+        "kms:ReEncrypt*",
+        "kms:GenerateDataKey*",
+        "kms:DescribeKey"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": [
+            "s3.${DOCUMENT_STORAGE_REGION}.amazonaws.com",
+            "secretsmanager.${DOCUMENT_STORAGE_REGION}.amazonaws.com"
+          ]
+        }
+      }
+    }
+  ]
+}

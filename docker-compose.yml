@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
     container_name: labsense-postgres
     restart: unless-stopped
     environment:
@@ -22,6 +22,33 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    container_name: labsense-redis
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--appendfsync",
+        "everysec",
+        "--save",
+        "60",
+        "1",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   backend:
     build:
       context: ./backend
@@ -31,6 +58,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       APP_NAME: ${APP_NAME:-LabSense API}
@@ -38,7 +67,10 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       API_V1_PREFIX: ${API_V1_PREFIX:-/api/v1}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-labsense_user}:${POSTGRES_PASSWORD:-change_me_local_dev_password}@postgres:5432/${POSTGRES_DB:-labsense_db}
+      MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-labsense_user}:${POSTGRES_PASSWORD:-change_me_local_dev_password}@postgres:5432/${POSTGRES_DB:-labsense_db}
+      APP_DB_USER: ${APP_DB_USER:-labsense_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-change_me_local_app_runtime_password}
+      DATABASE_URL: postgresql+psycopg://${APP_DB_USER:-labsense_app}:${APP_DB_PASSWORD:-change_me_local_app_runtime_password}@postgres:5432/${POSTGRES_DB:-labsense_db}
       AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-dev-only-insecure-change-me-32-chars-minimum}
       AUTH_JWT_ALGORITHM: ${AUTH_JWT_ALGORITHM:-HS256}
       AUTH_JWT_ISSUER: ${AUTH_JWT_ISSUER:-labsense-api}
@@ -47,13 +79,29 @@ services:
       AUTH_REFRESH_TOKEN_EXPIRE_DAYS: ${AUTH_REFRESH_TOKEN_EXPIRE_DAYS:-7}
       AUTH_COOKIE_SAMESITE: ${AUTH_COOKIE_SAMESITE:-lax}
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
+      RATE_LIMIT_REDIS_URL: ${RATE_LIMIT_REDIS_URL:-redis://redis:6379/0}
+      RATE_LIMIT_REDIS_FAIL_OPEN: ${RATE_LIMIT_REDIS_FAIL_OPEN:-false}
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
       AUTH_RATE_LIMIT_REGISTER_MAX: ${AUTH_RATE_LIMIT_REGISTER_MAX:-15}
       AUTH_RATE_LIMIT_REGISTER_WINDOW_SECONDS: ${AUTH_RATE_LIMIT_REGISTER_WINDOW_SECONDS:-300}
       AUTH_RATE_LIMIT_LOGIN_MAX: ${AUTH_RATE_LIMIT_LOGIN_MAX:-20}
       AUTH_RATE_LIMIT_LOGIN_WINDOW_SECONDS: ${AUTH_RATE_LIMIT_LOGIN_WINDOW_SECONDS:-60}
+      AUTH_RATE_LIMIT_LOGIN_ACCOUNT_MAX: ${AUTH_RATE_LIMIT_LOGIN_ACCOUNT_MAX:-10}
+      AUTH_RATE_LIMIT_LOGIN_ACCOUNT_WINDOW_SECONDS: ${AUTH_RATE_LIMIT_LOGIN_ACCOUNT_WINDOW_SECONDS:-300}
       AUTH_RATE_LIMIT_REFRESH_MAX: ${AUTH_RATE_LIMIT_REFRESH_MAX:-30}
       AUTH_RATE_LIMIT_REFRESH_WINDOW_SECONDS: ${AUTH_RATE_LIMIT_REFRESH_WINDOW_SECONDS:-60}
+      AI_SUMMARY_RATE_LIMIT_MAX: ${AI_SUMMARY_RATE_LIMIT_MAX:-15}
+      AI_SUMMARY_RATE_LIMIT_WINDOW_SECONDS: ${AI_SUMMARY_RATE_LIMIT_WINDOW_SECONDS:-60}
+      REPORT_GENERATE_RATE_LIMIT_MAX: ${REPORT_GENERATE_RATE_LIMIT_MAX:-20}
+      REPORT_GENERATE_RATE_LIMIT_WINDOW_SECONDS: ${REPORT_GENERATE_RATE_LIMIT_WINDOW_SECONDS:-60}
+      MALWARE_SCANNER_BACKEND: ${MALWARE_SCANNER_BACKEND:-disabled_dev}
+      MALWARE_SCANNER_HOST: ${MALWARE_SCANNER_HOST:-clamav}
+      MALWARE_SCANNER_PORT: ${MALWARE_SCANNER_PORT:-3310}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-local_dev_mailbox}
+      DOCUMENT_PHYSICAL_PURGE_ENABLED: ${DOCUMENT_PHYSICAL_PURGE_ENABLED:-false}
+      MAINTENANCE_CLEANUP_ENABLED: ${MAINTENANCE_CLEANUP_ENABLED:-true}
+      MAINTENANCE_CLEANUP_INTERVAL_SECONDS: ${MAINTENANCE_CLEANUP_INTERVAL_SECONDS:-3600}
       DOCUMENT_STORAGE_BACKEND: ${DOCUMENT_STORAGE_BACKEND:-local_filesystem}
       DOCUMENT_STORAGE_DIR: ${DOCUMENT_STORAGE_DIR:-/var/lib/labsense/private_documents}
       DOCUMENT_STORAGE_BUCKET: ${DOCUMENT_STORAGE_BUCKET:-labsense-private-dev}
@@ -62,7 +110,7 @@ services:
       DOCUMENT_ORG_MAX_COUNT: ${DOCUMENT_ORG_MAX_COUNT:-1000}
       DOCUMENT_UPLOAD_RATE_LIMIT_MAX: ${DOCUMENT_UPLOAD_RATE_LIMIT_MAX:-20}
       DOCUMENT_UPLOAD_RATE_LIMIT_WINDOW_SECONDS: ${DOCUMENT_UPLOAD_RATE_LIMIT_WINDOW_SECONDS:-60}
-      OCR_PROCESSING_BACKEND: ${OCR_PROCESSING_BACKEND:-local_thread_pool}
+      OCR_PROCESSING_BACKEND: ${OCR_PROCESSING_BACKEND:-celery_redis}
       OCR_MAX_PAGES: ${OCR_MAX_PAGES:-20}
       OCR_MAX_IMAGE_PIXELS: ${OCR_MAX_IMAGE_PIXELS:-25000000}
       OCR_MAX_IMAGE_DIMENSION: ${OCR_MAX_IMAGE_DIMENSION:-8000}
@@ -70,12 +118,169 @@ services:
       OCR_JOB_TIMEOUT_SECONDS: ${OCR_JOB_TIMEOUT_SECONDS:-60}
       OCR_MAX_RETRIES: ${OCR_MAX_RETRIES:-3}
       OCR_WORKER_THREADS: ${OCR_WORKER_THREADS:-2}
+      OCR_STALLED_JOB_TIMEOUT_SECONDS: ${OCR_STALLED_JOB_TIMEOUT_SECONDS:-180}
+      OCR_OUTBOX_RELAY_ENABLED: ${OCR_OUTBOX_RELAY_ENABLED:-true}
+      OCR_OUTBOX_POLL_INTERVAL_SECONDS: ${OCR_OUTBOX_POLL_INTERVAL_SECONDS:-2.0}
+      OCR_OUTBOX_BATCH_SIZE: ${OCR_OUTBOX_BATCH_SIZE:-20}
+      OCR_OUTBOX_MAX_ATTEMPTS: ${OCR_OUTBOX_MAX_ATTEMPTS:-5}
+      OCR_OUTBOX_RETRY_BACKOFF_SECONDS: ${OCR_OUTBOX_RETRY_BACKOFF_SECONDS:-3}
+      OCR_OUTBOX_RETRY_BACKOFF_MAX_SECONDS: ${OCR_OUTBOX_RETRY_BACKOFF_MAX_SECONDS:-120}
+      OCR_EXECUTION_LEASE_SECONDS: ${OCR_EXECUTION_LEASE_SECONDS:-120}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_TASK_DEFAULT_QUEUE: ${CELERY_TASK_DEFAULT_QUEUE:-ocr_processing}
+      CELERY_TASK_SOFT_TIME_LIMIT_SECONDS: ${CELERY_TASK_SOFT_TIME_LIMIT_SECONDS:-60}
+      CELERY_TASK_TIME_LIMIT_SECONDS: ${CELERY_TASK_TIME_LIMIT_SECONDS:-90}
+      CELERY_TASK_MAX_RETRIES: ${CELERY_TASK_MAX_RETRIES:-3}
+      CELERY_TASK_RETRY_BACKOFF_SECONDS: ${CELERY_TASK_RETRY_BACKOFF_SECONDS:-5}
+      CELERY_TASK_RETRY_BACKOFF_MAX_SECONDS: ${CELERY_TASK_RETRY_BACKOFF_MAX_SECONDS:-120}
+      CELERY_WORKER_CONCURRENCY: ${CELERY_WORKER_CONCURRENCY:-2}
+      AI_PROVIDER: ${AI_PROVIDER:-local_grounded}
+      AI_MODEL: ${AI_MODEL:-local-grounded-v1}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_REQUEST_TIMEOUT_SECONDS: ${AI_REQUEST_TIMEOUT_SECONDS:-15}
+      AI_MAX_RETRIES: ${AI_MAX_RETRIES:-2}
+      AI_SUMMARY_RETENTION_DAYS: ${AI_SUMMARY_RETENTION_DAYS:-90}
+      INTEGRATION_SECRET_ENCRYPTION_KEY_ID: ${INTEGRATION_SECRET_ENCRYPTION_KEY_ID:-ik1}
+      INTEGRATION_SECRET_ENCRYPTION_KEY: ${INTEGRATION_SECRET_ENCRYPTION_KEY:-dev-only-integration-secret-key-change-me-32}
+      INTEGRATION_ALLOW_SANDBOX_URLS: ${INTEGRATION_ALLOW_SANDBOX_URLS:-true}
+      INTEGRATION_SANDBOX_ALLOWED_ORIGINS: ${INTEGRATION_SANDBOX_ALLOWED_ORIGINS:-http://127.0.0.1:8090,http://localhost:8090,http://127.0.0.1:8095,http://localhost:8095,http://hapi-fhir:8080,http://smart-sandbox:8095}
+      INTEGRATION_ALLOWED_REDIRECT_URIS: ${INTEGRATION_ALLOWED_REDIRECT_URIS:-http://localhost:3000/integrations/callback,http://127.0.0.1:3000/integrations/callback}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY_ID: ${INBOUND_QUARANTINE_ENCRYPTION_KEY_ID:-qk1}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY: ${INBOUND_QUARANTINE_ENCRYPTION_KEY:-}
     volumes:
       - labsense_private_documents:/var/lib/labsense/private_documents
     ports:
       - "${BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+      sh -c 'if [ "$${ENVIRONMENT:-development}" = "development" ] || [ "$${ENVIRONMENT:-development}" = "test" ]; then python scripts/provision_db_runtime_role.py --admin-url-env MIGRATION_DATABASE_URL --runtime-role "$${APP_DB_USER:-labsense_app}" --password-env APP_DB_PASSWORD --allow-weak-dev-password; else python scripts/provision_db_runtime_role.py --admin-url-env MIGRATION_DATABASE_URL --runtime-role "$${APP_DB_USER:-labsense_app}" --password-env APP_DB_PASSWORD; fi && alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000'
+
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: labsense-celery-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      APP_NAME: ${APP_NAME:-LabSense API}
+      APP_VERSION: ${APP_VERSION:-0.1.0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+psycopg://${APP_DB_USER:-labsense_app}:${APP_DB_PASSWORD:-change_me_local_app_runtime_password}@postgres:5432/${POSTGRES_DB:-labsense_db}
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-dev-only-insecure-change-me-32-chars-minimum}
+      MALWARE_SCANNER_BACKEND: ${MALWARE_SCANNER_BACKEND:-disabled_dev}
+      MALWARE_SCANNER_HOST: ${MALWARE_SCANNER_HOST:-clamav}
+      MALWARE_SCANNER_PORT: ${MALWARE_SCANNER_PORT:-3310}
+      MALWARE_SCANNER_TIMEOUT_SECONDS: ${MALWARE_SCANNER_TIMEOUT_SECONDS:-10.0}
+      MALWARE_SCANNER_FAIL_OPEN: ${MALWARE_SCANNER_FAIL_OPEN:-false}
+      DOCUMENT_STORAGE_BACKEND: ${DOCUMENT_STORAGE_BACKEND:-local_filesystem}
+      DOCUMENT_STORAGE_DIR: ${DOCUMENT_STORAGE_DIR:-/var/lib/labsense/private_documents}
+      DOCUMENT_STORAGE_BUCKET: ${DOCUMENT_STORAGE_BUCKET:-labsense-private-dev}
+      OCR_PROCESSING_BACKEND: ${OCR_PROCESSING_BACKEND:-celery_redis}
+      OCR_MAX_PAGES: ${OCR_MAX_PAGES:-20}
+      OCR_MAX_IMAGE_PIXELS: ${OCR_MAX_IMAGE_PIXELS:-25000000}
+      OCR_MAX_IMAGE_DIMENSION: ${OCR_MAX_IMAGE_DIMENSION:-8000}
+      OCR_RENDER_DPI: ${OCR_RENDER_DPI:-200}
+      OCR_JOB_TIMEOUT_SECONDS: ${OCR_JOB_TIMEOUT_SECONDS:-60}
+      OCR_MAX_RETRIES: ${OCR_MAX_RETRIES:-3}
+      OCR_STALLED_JOB_TIMEOUT_SECONDS: ${OCR_STALLED_JOB_TIMEOUT_SECONDS:-180}
+      OCR_EXECUTION_LEASE_SECONDS: ${OCR_EXECUTION_LEASE_SECONDS:-120}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_TASK_DEFAULT_QUEUE: ${CELERY_TASK_DEFAULT_QUEUE:-ocr_processing}
+      CELERY_TASK_SOFT_TIME_LIMIT_SECONDS: ${CELERY_TASK_SOFT_TIME_LIMIT_SECONDS:-60}
+      CELERY_TASK_TIME_LIMIT_SECONDS: ${CELERY_TASK_TIME_LIMIT_SECONDS:-90}
+      CELERY_TASK_MAX_RETRIES: ${CELERY_TASK_MAX_RETRIES:-3}
+      CELERY_TASK_RETRY_BACKOFF_SECONDS: ${CELERY_TASK_RETRY_BACKOFF_SECONDS:-5}
+      CELERY_TASK_RETRY_BACKOFF_MAX_SECONDS: ${CELERY_TASK_RETRY_BACKOFF_MAX_SECONDS:-120}
+      CELERY_WORKER_CONCURRENCY: ${CELERY_WORKER_CONCURRENCY:-2}
+      AI_PROVIDER: ${AI_PROVIDER:-local_grounded}
+      AI_MODEL: ${AI_MODEL:-local-grounded-v1}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_REQUEST_TIMEOUT_SECONDS: ${AI_REQUEST_TIMEOUT_SECONDS:-15}
+      AI_MAX_RETRIES: ${AI_MAX_RETRIES:-2}
+      AI_SUMMARY_RETENTION_DAYS: ${AI_SUMMARY_RETENTION_DAYS:-90}
+      INTEGRATION_SECRET_ENCRYPTION_KEY_ID: ${INTEGRATION_SECRET_ENCRYPTION_KEY_ID:-ik1}
+      INTEGRATION_SECRET_ENCRYPTION_KEY: ${INTEGRATION_SECRET_ENCRYPTION_KEY:-dev-only-integration-secret-key-change-me-32}
+      INTEGRATION_ALLOW_SANDBOX_URLS: ${INTEGRATION_ALLOW_SANDBOX_URLS:-true}
+      INTEGRATION_SANDBOX_ALLOWED_ORIGINS: ${INTEGRATION_SANDBOX_ALLOWED_ORIGINS:-http://127.0.0.1:8090,http://localhost:8090,http://127.0.0.1:8095,http://localhost:8095,http://hapi-fhir:8080,http://smart-sandbox:8095}
+      INTEGRATION_ALLOWED_REDIRECT_URIS: ${INTEGRATION_ALLOWED_REDIRECT_URIS:-http://localhost:3000/integrations/callback,http://127.0.0.1:3000/integrations/callback}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY_ID: ${INBOUND_QUARANTINE_ENCRYPTION_KEY_ID:-qk1}
+      INBOUND_QUARANTINE_ENCRYPTION_KEY: ${INBOUND_QUARANTINE_ENCRYPTION_KEY:-}
+      MAINTENANCE_CLEANUP_ENABLED: ${MAINTENANCE_CLEANUP_ENABLED:-true}
+      MAINTENANCE_CLEANUP_INTERVAL_SECONDS: ${MAINTENANCE_CLEANUP_INTERVAL_SECONDS:-3600}
+    volumes:
+      - labsense_private_documents:/var/lib/labsense/private_documents
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "celery -A app.core.celery_app:celery_app inspect ping --timeout=5 | grep -q pong",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+    command: >
+      sh -c "celery -A app.core.celery_app:celery_app worker --loglevel=info --concurrency=${CELERY_WORKER_CONCURRENCY:-2} --queues=${CELERY_TASK_DEFAULT_QUEUE:-ocr_processing}"
+
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: labsense-celery-beat
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      APP_NAME: ${APP_NAME:-LabSense API}
+      APP_VERSION: ${APP_VERSION:-0.1.0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+psycopg://${APP_DB_USER:-labsense_app}:${APP_DB_PASSWORD:-change_me_local_app_runtime_password}@postgres:5432/${POSTGRES_DB:-labsense_db}
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-dev-only-insecure-change-me-32-chars-minimum}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_TASK_DEFAULT_QUEUE: ${CELERY_TASK_DEFAULT_QUEUE:-ocr_processing}
+      MAINTENANCE_CLEANUP_ENABLED: ${MAINTENANCE_CLEANUP_ENABLED:-true}
+      MAINTENANCE_CLEANUP_INTERVAL_SECONDS: ${MAINTENANCE_CLEANUP_INTERVAL_SECONDS:-3600}
+      DOCUMENT_STORAGE_BACKEND: ${DOCUMENT_STORAGE_BACKEND:-local_filesystem}
+      DOCUMENT_STORAGE_DIR: ${DOCUMENT_STORAGE_DIR:-/var/lib/labsense/private_documents}
+    volumes:
+      - labsense_private_documents:/var/lib/labsense/private_documents
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "test -f /tmp/celerybeat.pid && kill -0 $$(cat /tmp/celerybeat.pid)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    command: >
+      sh -c "rm -f /tmp/celerybeat.pid && celery -A app.core.celery_app:celery_app beat --loglevel=info --pidfile=/tmp/celerybeat.pid --schedule=/tmp/celerybeat-schedule"
 
   frontend:
     build:
@@ -93,6 +298,84 @@ services:
     ports:
       - "3000:3000"
 
+  clamav:
+    image: clamav/clamav:stable@sha256:46eb6eaa5c37f92e472b9347090a5bb09f6d2ed57a0fce36af0843ddea98eddd
+    platform: linux/amd64
+    container_name: labsense-clamav
+    profiles: ["security"]
+    restart: unless-stopped
+    expose:
+      - "3310"
+    volumes:
+      - clamav_data:/var/lib/clamav
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  hapi-fhir:
+    image: hapiproject/hapi@sha256:08afec00897a5813b165ff2e8b03ca075986493518bd7a279b9f7c0b89de152f
+    container_name: labsense-hapi-fhir
+    profiles: ["fhir-test", "smart-sandbox"]
+    restart: unless-stopped
+    environment:
+      hapi.fhir.fhir_version: R4
+      hapi.fhir.allow_multiple_delete: "true"
+    ports:
+      - "127.0.0.1:8090:8080"
+
+  smart-sandbox:
+    build:
+      context: ./infrastructure/smart-sandbox
+      dockerfile: Dockerfile
+    container_name: labsense-smart-sandbox
+    profiles: ["smart-sandbox"]
+    restart: unless-stopped
+    environment:
+      SMART_SANDBOX_CLIENT_ID: ${SMART_SANDBOX_CLIENT_ID:-labsense-sandbox-client}
+      SMART_SANDBOX_CLIENT_SECRET: ${SMART_SANDBOX_CLIENT_SECRET:-labsense-sandbox-secret-change-in-env}
+      SMART_SANDBOX_ISSUER: ${SMART_SANDBOX_ISSUER:-http://smart-sandbox:8095}
+    ports:
+      - "127.0.0.1:8095:8095"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:f6ecf956e424c4c2e1fc441a1066a49bf6fc941712572799185bc9670a595990
+    container_name: labsense-minio
+    profiles: ["storage"]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-labsense_minio_dev}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-labsense_minio_dev_password_123}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
 volumes:
   postgres_data:
+  redis_data:
   labsense_private_documents:
+  clamav_data:
+  minio_data:

@@ -1,0 +1,76 @@
+{
+  "environment": "staging",
+  "owner": "platform-security",
+  "non_phi_telemetry_policy": "Emit only aggregate counts, HTTP status codes, worker heartbeats, and request IDs; never emit patient names, identifiers, or clinical values.",
+  "health_probes": {
+    "liveness": {
+      "path": "/live",
+      "expected_status": 200,
+      "interval_seconds": 15
+    },
+    "readiness": {
+      "path": "/ready",
+      "expected_status": 200,
+      "failure_status": 503,
+      "required_components": [
+        "database",
+        "migrations",
+        "object_storage",
+        "redis_broker",
+        "celery_workers",
+        "celery_beat",
+        "malware_scanner"
+      ]
+    }
+  },
+  "cloudwatch_alarms_template": [
+    {
+      "alarm_name": "labsense-staging-readiness-failure",
+      "metric": "ReadinessProbe5xxCount",
+      "period_seconds": 60,
+      "evaluation_periods": 2,
+      "threshold": 1
+    },
+    {
+      "alarm_name": "labsense-staging-rds-cpu-high",
+      "namespace": "AWS/RDS",
+      "metric": "CPUUtilization",
+      "period_seconds": 300,
+      "evaluation_periods": 3,
+      "threshold": 80
+    },
+    {
+      "alarm_name": "labsense-staging-rds-free-storage-low",
+      "namespace": "AWS/RDS",
+      "metric": "FreeStorageSpace",
+      "period_seconds": 300,
+      "evaluation_periods": 2,
+      "comparison_operator": "LessThanThreshold",
+      "threshold_bytes": 5368709120
+    },
+    {
+      "alarm_name": "labsense-staging-redis-evictions-nonzero",
+      "namespace": "AWS/ElastiCache",
+      "metric": "Evictions",
+      "period_seconds": 60,
+      "evaluation_periods": 1,
+      "threshold": 1
+    },
+    {
+      "alarm_name": "labsense-staging-clamav-scan-failures",
+      "metric": "MalwareScannerUnavailableCount",
+      "period_seconds": 60,
+      "evaluation_periods": 2,
+      "threshold": 1
+    }
+  ],
+  "backup_policy_template": {
+    "rds_automated_backup_retention_days": 14,
+    "rds_storage_encrypted_kms": true,
+    "rds_deletion_protection": true,
+    "s3_document_bucket_versioning": "Enabled",
+    "s3_document_bucket_object_lock": "GOVERNANCE",
+    "pg_dump_drill_script": "backend/scripts/postgres_backup_dr.py",
+    "backup_bucket_policy": "infrastructure/aws/iam-backup-restore-least-privilege.json"
+  }
+}
