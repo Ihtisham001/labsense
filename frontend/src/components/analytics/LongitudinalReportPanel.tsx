@@ -25,6 +25,7 @@ interface LongitudinalReportPanelProps {
   filterStartDate?: string;
   filterEndDate?: string;
   overview: PatientAnalyticsOverviewRecord;
+  activeAiSummaryId?: string | null;
 }
 
 function formatBytes(bytes: number): string {
@@ -56,10 +57,12 @@ export function LongitudinalReportPanel({
   filterStartDate = "",
   filterEndDate = "",
   overview,
+  activeAiSummaryId = null,
 }: LongitudinalReportPanelProps) {
   const [reportTitle, setReportTitle] = useState("LabSense Longitudinal Laboratory Report");
   const [customStartDate, setCustomStartDate] = useState<string | null>(null);
   const [customEndDate, setCustomEndDate] = useState<string | null>(null);
+  const [includeAiSummary, setIncludeAiSummary] = useState(true);
   const [history, setHistory] = useState<GeneratedReportRecord[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -136,6 +139,8 @@ export function LongitudinalReportPanel({
         category_slug: categorySlug || undefined,
         start_date: reportStartDate || undefined,
         end_date: reportEndDate || undefined,
+        include_ai_summary_id:
+          includeAiSummary && activeAiSummaryId ? activeAiSummaryId : undefined,
       };
       const created = isPatientSelf
         ? await generateMyLongitudinalReport(payload, organizationId)
@@ -244,10 +249,23 @@ export function LongitudinalReportPanel({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <span className="text-[11px] text-slate-500">
-            Category scope: <strong>{categorySlug || "All Categories"}</strong> · Downloads are
-            individually authorized &amp; audited.
-          </span>
+          <div className="space-y-1">
+            <span className="block text-[11px] text-slate-500">
+              Category scope: <strong>{categorySlug || "All Categories"}</strong> · Downloads are
+              individually authorized &amp; audited.
+            </span>
+            {activeAiSummaryId ? (
+              <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={includeAiSummary}
+                  onChange={(e) => setIncludeAiSummary(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                />
+                <span>Include active AI educational summary section (non-diagnostic)</span>
+              </label>
+            ) : null}
+          </div>
           <button
             type="submit"
             disabled={isGenerating || hasInvalidDateRange}

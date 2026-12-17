@@ -582,4 +582,232 @@ describe("Longitudinal Biomarker Analytics Workspace", () => {
     URL.revokeObjectURL = originalRevokeObjectURL;
     anchorClickSpy.mockRestore();
   });
+
+  it("generates grounded AI summary, renders evidence and education sections, and handles provider errors", async () => {
+    document.cookie = "labsense_csrf_token=csrf-ai-ui";
+    let shouldFailGenerate = true;
+    const mockAiSummary = {
+      id: "44444444-4444-4444-4444-444444444444",
+      summary_identifier: "LSA-20261208-CCDD1122",
+      patient_id: PATIENT_USER.id,
+      organization_id: null,
+      requested_by_user_id: PATIENT_USER.id,
+      requested_by_role: "patient",
+      scope_mode: "patient_self_multi_lab",
+      purpose: "clinical_review",
+      category_slug: null,
+      start_date: null,
+      end_date: null,
+      provider_name: "local_grounded",
+      model_name: "local-grounded-v1",
+      prompt_version: "05c-grounded-v1",
+      measurement_count: 3,
+      biomarker_count: 2,
+      flag_count: 1,
+      summary: {
+        overall_summary: {
+          title: "Verified Laboratory History Overview",
+          statement: "Analyzed 3 verified measurement(s) across 2 canonical biomarker series.",
+          evidence_category: "observed_data",
+          source_result_ids: [HGB_PREV.result_id, HGB_LATEST.result_id],
+          source_flag_ids: [],
+        },
+        important_measurements: [
+          {
+            title: "Hemoglobin: 11.5 g/dL",
+            statement: "Verified measurement on 2026-04-01 from Beta Diagnostics recorded 11.5 g/dL.",
+            evidence_category: "observed_data",
+            source_result_ids: [HGB_LATEST.result_id],
+            source_flag_ids: [],
+          },
+        ],
+        outside_reference_measurements: [
+          {
+            title: "Hemoglobin (below available reference interval)",
+            statement: "Verified value 11.5 g/dL falls below [12.0 - 16.0 g/dL].",
+            evidence_category: "observed_data",
+            source_result_ids: [HGB_LATEST.result_id],
+            source_flag_ids: [],
+          },
+        ],
+        historical_changes: [
+          {
+            title: "Hemoglobin: decreased",
+            statement: "Changed from 13.5 to 11.5 g/dL (-14.81%).",
+            evidence_category: "observed_data",
+            source_result_ids: [HGB_PREV.result_id, HGB_LATEST.result_id],
+            source_flag_ids: [],
+          },
+        ],
+        mathematical_pattern_flags: [
+          {
+            title: "Hemoglobin outside laboratory reference interval",
+            statement: "Latest measurement fell below evaluated range.",
+            evidence_category: "mathematical_flag",
+            source_result_ids: [HGB_LATEST.result_id],
+            source_flag_ids: [HGB_FLAG.flag_id],
+          },
+        ],
+        missing_data_and_limitations: [
+          {
+            title: "HbA1c: Single verified measurement",
+            statement: "Only one verified measurement is available.",
+            evidence_category: "missing_or_uncertain",
+            source_result_ids: [A1C_POINT.result_id],
+            source_flag_ids: [],
+          },
+        ],
+        educational_explanations: [
+          {
+            canonical_code: "HGB",
+            test_name: "Hemoglobin",
+            explanation: "Hemoglobin is a protein inside red blood cells measured in a CBC.",
+            evidence_category: "general_educational_information",
+            related_result_ids: [HGB_LATEST.result_id],
+          },
+        ],
+      },
+      source_references: [
+        {
+          result_id: HGB_PREV.result_id,
+          report_id: HGB_PREV.report_id,
+          measurement_date: HGB_PREV.measurement_date,
+          test_name: "Hemoglobin",
+          canonical_code: "HGB",
+          original_value_text: "13.5",
+          original_unit: "g/dL",
+          comparable_value_text: "13.5 g/dL",
+          reference_status: "evaluated",
+          reference_position: "within_reference",
+          laboratory_name: "Alpha Diagnostics",
+          report_code: "R-1",
+        },
+        {
+          result_id: HGB_LATEST.result_id,
+          report_id: HGB_LATEST.report_id,
+          measurement_date: HGB_LATEST.measurement_date,
+          test_name: "Hemoglobin",
+          canonical_code: "HGB",
+          original_value_text: "11.5",
+          original_unit: "g/dL",
+          comparable_value_text: "11.5 g/dL",
+          reference_status: "evaluated",
+          reference_position: "below_reference",
+          laboratory_name: "Beta Diagnostics",
+          report_code: "R-2",
+        },
+      ],
+      non_diagnostic_disclaimer: "Non-diagnostic AI educational summary only.",
+      verified_only_notice: "Verified only.",
+      generated_at: "2026-12-08T10:15:00Z",
+      retention_expires_at: "2027-03-08T10:15:00Z",
+      created_at: "2026-12-08T10:15:00Z",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/v1/auth/refresh")) {
+          return new Response(
+            JSON.stringify({
+              access_token: "pat-ai-tok",
+              token_type: "bearer",
+              expires_in: 900,
+              csrf_token: "csrf-ai-ui",
+              user: PATIENT_USER,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/api/v1/auth/me")) {
+          return new Response(JSON.stringify(PATIENT_USER), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/v1/organizations")) {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/v1/catalogue/categories")) {
+          return new Response(JSON.stringify(MOCK_OVERVIEW.categories), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("/api/v1/analytics/patients/me/overview")) {
+          return new Response(JSON.stringify(MOCK_OVERVIEW), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("/api/v1/reports/patients/me") && (!init || init.method === "GET")) {
+          return new Response(
+            JSON.stringify({ items: [], total: 0, offset: 0, limit: 15 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/v1/ai-summaries/patients/me") && (!init || init.method === "GET")) {
+          return new Response(
+            JSON.stringify({ items: [], total: 0, offset: 0, limit: 1 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/api/v1/ai-summaries/patients/me") && init?.method === "POST") {
+          if (shouldFailGenerate) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: "ai_provider_unconfigured",
+                  message: "AI intelligence provider is not configured in this environment.",
+                },
+              }),
+              { status: 503, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify(mockAiSummary), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    render(
+      <TenantProvider>
+        <AnalyticsPage />
+      </TenantProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("AI-Assisted Laboratory Intelligence")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Educational Support Notice:/i)).toBeInTheDocument();
+
+    // First attempt -> graceful provider error message displayed cleanly.
+    fireEvent.click(screen.getByRole("button", { name: /Generate AI Summary/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/AI intelligence provider is not configured in this environment/i),
+      ).toBeInTheDocument();
+    });
+
+    // Retry generation -> renders grounded sections, evidence pills, education section, and PDF checkbox!
+    shouldFailGenerate = false;
+    fireEvent.click(screen.getByRole("button", { name: /Generate AI Summary/i }));
+    await waitFor(() => {
+      expect(screen.getByText("LSA-20261208-CCDD1122")).toBeInTheDocument();
+      expect(
+        screen.getByText(/7\. General Educational Explanations/i),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/Include active AI educational summary section/i),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Regenerate Summary/i })).toBeInTheDocument();
+    });
+  });
 });

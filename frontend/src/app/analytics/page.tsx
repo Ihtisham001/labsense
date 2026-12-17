@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
+import { AiIntelligencePanel } from "@/components/analytics/AiIntelligencePanel";
 import { BiomarkerTrendPanel } from "@/components/analytics/BiomarkerTrendPanel";
 import { LongitudinalReportPanel } from "@/components/analytics/LongitudinalReportPanel";
 import { LabAnalyticsChart } from "@/components/dashboard/LabAnalyticsChart";
@@ -40,6 +41,7 @@ function AnalyticsWorkspaceContent() {
 
   const [categories, setCategories] = useState<TestCategoryRecord[]>([]);
   const [overview, setOverview] = useState<PatientAnalyticsOverviewRecord | null>(null);
+  const [activeAiSummaryId, setActiveAiSummaryId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showDemoPreview, setShowDemoPreview] = useState(false);
@@ -61,7 +63,20 @@ function AnalyticsWorkspaceContent() {
 
   useEffect(() => {
     if (!user) {
-      return;
+      if (isAuthLoading) {
+        return;
+      }
+      let active = true;
+      Promise.resolve().then(() => {
+        if (!active) return;
+        setOverview(null);
+        setSelectedGroupKey(null);
+        setLoadedPatientId("");
+        setErrorMessage(null);
+      });
+      return () => {
+        active = false;
+      };
     }
     if (!isPatientUser && !loadedPatientId) {
       return;
@@ -117,6 +132,7 @@ function AnalyticsWorkspaceContent() {
     void loadAnalytics();
     return () => controller.abort();
   }, [
+    isAuthLoading,
     user,
     isPatientUser,
     loadedPatientId,
@@ -389,6 +405,7 @@ function AnalyticsWorkspaceContent() {
                   <div className="lg:col-span-8">
                     {activeSeries ? (
                       <BiomarkerTrendPanel
+                        key={`${overview.patient_id}:${activeOrgId ?? "self"}:${activeSeries.group_key}`}
                         patientId={overview.patient_id}
                         organizationId={activeOrgId}
                         series={activeSeries}
@@ -435,6 +452,16 @@ function AnalyticsWorkspaceContent() {
                 </Card>
               ) : null}
 
+              <AiIntelligencePanel
+                patientId={overview.patient_id}
+                isPatientSelf={isPatientUser}
+                organizationId={activeOrgId}
+                categorySlug={categoryFilter || undefined}
+                filterStartDate={startDate}
+                filterEndDate={endDate}
+                onActiveSummaryChange={setActiveAiSummaryId}
+              />
+
               <LongitudinalReportPanel
                 patientId={overview.patient_id}
                 isPatientSelf={isPatientUser}
@@ -443,6 +470,7 @@ function AnalyticsWorkspaceContent() {
                 filterStartDate={startDate}
                 filterEndDate={endDate}
                 overview={overview}
+                activeAiSummaryId={activeAiSummaryId}
               />
             </div>
           ) : !isPatientUser ? (

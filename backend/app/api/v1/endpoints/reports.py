@@ -4,7 +4,7 @@ import re
 import uuid
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, Query, status
+from fastapi import APIRouter, Body, Depends, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -17,19 +17,24 @@ from app.api.deps import (
 )
 from app.core.config import Settings
 from app.core.exceptions import AppError
+from app.core.rate_limit import enforce_report_generate_rate_limit
 from app.models.user import User
 from app.repositories.patient_repository import PatientRepository
 from app.schemas.report import (
+    GeneratedReportLegalHoldRequest,
+    GeneratedReportLegalHoldResponse,
     GeneratedReportListResponse,
     GeneratedReportResponse,
     GenerateLongitudinalReportRequest,
 )
 from app.services.analytics_service import DEFAULT_ANALYTICS_PURPOSE
 from app.services.report_service import (
+    delete_generated_report,
     generate_longitudinal_report,
     get_generated_report_metadata,
     list_generated_reports_for_patient,
     prepare_generated_report_download,
+    set_generated_report_legal_hold,
 )
 
 router = APIRouter(prefix="/reports", tags=["longitudinal-reports"])
@@ -61,6 +66,7 @@ def _resolve_self_patient_id(db: Session, current_user: User) -> uuid.UUID:
     summary="Generate an authorized longitudinal PDF report for the signed-in patient",
 )
 def generate_my_longitudinal_report_endpoint(
+    request: Request,
     payload: GenerateLongitudinalReportRequest = Body(
         default_factory=GenerateLongitudinalReportRequest
     ),
@@ -71,6 +77,11 @@ def generate_my_longitudinal_report_endpoint(
     ip_hash: str = Depends(get_request_ip_hash),
 ) -> GeneratedReportResponse:
     """Generate and privately store a longitudinal PDF report for the owning patient."""
+    enforce_report_generate_rate_limit(
+        request=request,
+        settings=settings,
+        actor_user_id=str(current_user.id),
+    )
     own_patient_id = _resolve_self_patient_id(db, current_user)
     return generate_longitudinal_report(
         db,
@@ -91,6 +102,7 @@ def generate_my_longitudinal_report_endpoint(
 )
 def generate_patient_longitudinal_report_endpoint(
     patient_id: uuid.UUID,
+    request: Request,
     payload: GenerateLongitudinalReportRequest = Body(
         default_factory=GenerateLongitudinalReportRequest
     ),
@@ -101,6 +113,11 @@ def generate_patient_longitudinal_report_endpoint(
     ip_hash: str = Depends(get_request_ip_hash),
 ) -> GeneratedReportResponse:
     """Generate a PDF report from verified measurements under strict consent and tenant checks."""
+    enforce_report_generate_rate_limit(
+        request=request,
+        settings=settings,
+        actor_user_id=str(current_user.id),
+    )
     return generate_longitudinal_report(
         db,
         settings=settings,
@@ -220,3 +237,50 @@ def download_generated_report_endpoint(
         "Content-Length": str(report.file_size_bytes),
     }
     return StreamingResponse(stream, media_type=report.mime_type, headers=headers)
+
+
+@router.post(
+    "/{report_id}/legal-hold",
+    response_model=GeneratedReportLegalHoldResponse,
+    summary="Enable or release legal hold on a generated longitudinal report (Platform Admin only)",
+)
+def set_generated_report_legal_hold_endpoint(
+    report_id: uuid.UUID,
+    payload: GeneratedReportLegalHoldRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_session),
+    ip_hash: str = Depends(get_request_ip_hash),
+) -> GeneratedReportLegalHoldResponse:
+    """Toggle legal hold flag preventing retention purge or deletion of a generated report."""
+    return set_generated_report_legal_hold(
+        db,
+        report_id=report_id,
+        legal_hold=payload.legal_hold,
+        reason=payload.reason,
+        current_user=current_user,
+        ip_address_hash=ip_hash,
+    )
+
+
+@router.delete(
+    "/{report_id}",
+    response_model=GeneratedReportResponse,
+    summary="Purge an authorized generated longitudinal report (unless under legal hold)",
+)
+def delete_generated_report_endpoint(
+    report_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
+    db: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_app_settings),
+    ip_hash: str = Depends(get_request_ip_hash),
+) -> GeneratedReportResponse:
+    """Purge a generated report after authorization and legal-hold checks."""
+    return delete_generated_report(
+        db,
+        settings=settings,
+        current_user=current_user,
+        report_id=report_id,
+        organization_id_header=organization_id_header,
+        ip_address_hash=ip_hash,
+    )

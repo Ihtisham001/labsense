@@ -766,9 +766,9 @@ def test_ambiguous_parsing_and_ocr_authorization_consent_isolation(ocr_env: dict
         assert db.scalar(select(ExtractedLabCandidate)) is not None
 
     # Verify Celery fail-closed setting in staging/prod.
-    prod_settings = Settings(
-        environment="production",
+    staging_settings = Settings(
+        environment="staging",
         auth_jwt_secret="x" * 40,
         cors_origins=["https://app.labsense.example"],
     )
-    assert prod_settings.effective_ocr_processing_backend == "celery_unconfigured"
+    assert staging_settings.effective_ocr_processing_backend == "celery_unconfigured"

@@ -705,3 +705,426 @@ def test_postgres_longitudinal_report_migration_0012_generation_and_revocation(
             "report_downloaded",
             "report_access_denied",
         }.issubset(audit_actions)
+
+
+def test_postgres_celery_0013_schema_and_durable_recovery(pg_env: dict) -> None:
+    """Verify migration 0013 columns/indexes, Celery job persistence, and stalled recovery on PG."""
+    from app.services.ocr_service import (
+        get_ocr_operations_summary,
+        recover_stalled_ocr_jobs,
+        retry_failed_ocr_job,
+    )
+
+    insp = inspect(pg_env["engine"])
+    job_cols = {col["name"] for col in insp.get_columns("document_processing_jobs")}
+    assert {
+        "celery_task_id",
+        "dispatcher_backend",
+        "queue_name",
+        "worker_hostname",
+        "max_retries",
+        "last_error_category",
+        "next_retry_at",
+        "processing_duration_ms",
+    }.issubset(job_cols)
+
+    job_indexes = {idx["name"] for idx in insp.get_indexes("document_processing_jobs")}
+    assert {
+        "ix_doc_proc_jobs_celery_task_id",
+        "ix_doc_proc_jobs_org_status_created",
+    }.issubset(job_indexes)
+
+    SessionFactory = pg_env["session_factory"]
+    settings: Settings = pg_env["settings"]
+    storage: LocalPrivateFilesystemStorage = pg_env["storage"]
+    org_id: uuid.UUID = pg_env["org_id"]
+    doctor_id: uuid.UUID = pg_env["doctor_id"]
+    doc_id: uuid.UUID = pg_env["document_id"]
+    patient_id: uuid.UUID = pg_env["patient_id"]
+
+    with SessionFactory() as db:
+        stalled_job = DocumentProcessingJob(
+            document_id=doc_id,
+            organization_id=org_id,
+            patient_id=patient_id,
+            requested_by_user_id=doctor_id,
+            purpose="clinical_review",
+            status=ProcessingJobStatus.QUEUED,
+            processing_stage="queued",
+            dispatcher_backend="celery_redis",
+            queue_name="ocr_processing",
+            celery_task_id=f"pg-stalled-{uuid.uuid4()}",
+            max_retries=3,
+            created_at=datetime.now(UTC) - timedelta(minutes=30),
+        )
+        db.add(stalled_job)
+        db.commit()
+        stalled_id = stalled_job.id
+
+        doctor = db.get(User, doctor_id)
+        assert doctor is not None
+
+        ops_before = get_ocr_operations_summary(
+            db, settings=settings, current_user=doctor, organization_id=org_id
+        )
+        assert ops_before.queued_count == 1
+        assert ops_before.stalled_count == 1
+
+        rec = recover_stalled_ocr_jobs(
+            db,
+            settings=settings,
+            current_user=doctor,
+            organization_id=org_id,
+            stalled_after_seconds=60,
+            requeue=False,
+        )
+        assert rec.recovered_job_ids == [stalled_id]
+
+        # Manual retry preserves historical failed row & dispatches a new job cleanly.
+        retried = retry_failed_ocr_job(
+            db,
+            settings=settings,
+            current_user=doctor,
+            job_id=stalled_id,
+            organization_id_header=org_id,
+            dispatcher=_NoOpDispatcher(),
+            storage_backend=storage,
+        )
+        assert retried.id != stalled_id
+        assert retried.celery_task_id is not None
+
+        all_jobs = list(
+            db.scalars(
+                select(DocumentProcessingJob).where(
+                    DocumentProcessingJob.document_id == doc_id
+                )
+            ).all()
+        )
+        assert len(all_jobs) == 2
+        assert db.get(DocumentProcessingJob, stalled_id) is not None
+
+
+def test_postgres_0014_outbox_skip_locked_concurrent_publishers_and_recovery(
+    pg_env: dict,
+) -> None:
+    """Verify migration 0014 outbox FK/indexes, SKIP LOCKED relay, and concurrent recovery."""
+    import threading
+    import time as py_time
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.core.processing_queue import DispatchResult
+    from app.models import OcrDispatchOutboxEvent, OutboxEventStatus
+    from app.services.ocr_service import (
+        publish_pending_ocr_outbox_events,
+        recover_stalled_ocr_jobs,
+    )
+
+    insp = inspect(pg_env["engine"])
+    assert "ocr_dispatch_outbox_events" in set(insp.get_table_names())
+    outbox_indexes = {idx["name"] for idx in insp.get_indexes("ocr_dispatch_outbox_events")}
+    assert {
+        "ix_ocr_outbox_pending_schedule",
+        "uq_ocr_outbox_active_job",
+    }.issubset(outbox_indexes)
+    job_cols = {col["name"] for col in insp.get_columns("document_processing_jobs")}
+    assert "execution_lease_expires_at" in job_cols
+
+    SessionFactory = pg_env["session_factory"]
+    settings: Settings = pg_env["settings"]
+    storage: LocalPrivateFilesystemStorage = pg_env["storage"]
+    org_id: uuid.UUID = pg_env["org_id"]
+    doctor_id: uuid.UUID = pg_env["doctor_id"]
+    doc_id: uuid.UUID = pg_env["document_id"]
+    patient_id: uuid.UUID = pg_env["patient_id"]
+
+    # 1. Outbox event cannot exist without an associated DocumentProcessingJob (PG FK guard).
+    with SessionFactory() as db:
+        orphan = OcrDispatchOutboxEvent(
+            job_id=uuid.uuid4(),
+            organization_id=org_id,
+            event_type="ocr.dispatch_requested",
+            destination_queue="ocr_processing",
+            celery_task_id=str(uuid.uuid4()),
+            payload_json={"job_id": str(uuid.uuid4())},
+            status=OutboxEventStatus.PENDING,
+        )
+        db.add(orphan)
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+    # 2. Seed two queued jobs + pending outbox events (distinct docs to satisfy active index).
+    with SessionFactory() as db:
+        pdf_bytes = _make_text_pdf(["Hemoglobin: 14.2 g/dL"])
+        doc2_id = uuid.uuid4()
+        stored2 = storage.put_bytes(
+            organization_id=org_id,
+            patient_id=patient_id,
+            document_id=doc2_id,
+            extension=".pdf",
+            data=pdf_bytes,
+        )
+        db.add(
+            MedicalDocument(
+                id=doc2_id,
+                patient_id=patient_id,
+                organization_id=org_id,
+                uploaded_by_user_id=doctor_id,
+                document_category=DocumentCategory.LABORATORY_REPORT,
+                description="PG Outbox Doc 2",
+                original_filename="pg_outbox_2.pdf",
+                mime_type="application/pdf",
+                file_size_bytes=stored2.size_bytes,
+                sha256_checksum=stored2.sha256_checksum,
+                object_storage_bucket=stored2.bucket,
+                object_storage_key=stored2.object_key,
+                storage_provider=stored2.storage_provider,
+                document_status=DocumentStatus.ACTIVE,
+                processing_status=DocumentProcessingStatus.PROCESSING,
+            )
+        )
+        db.flush()
+
+        for target_doc in (doc_id, doc2_id):
+            job = DocumentProcessingJob(
+                id=uuid.uuid4(),
+                document_id=target_doc,
+                organization_id=org_id,
+                patient_id=patient_id,
+                requested_by_user_id=doctor_id,
+                purpose="clinical_review",
+                status=ProcessingJobStatus.QUEUED,
+                processing_stage="awaiting_broker_relay",
+                celery_task_id=str(uuid.uuid4()),
+                dispatcher_backend="celery_redis",
+                queue_name="ocr_processing",
+            )
+            ob = OcrDispatchOutboxEvent(
+                job_id=job.id,
+                organization_id=org_id,
+                event_type="ocr.dispatch_requested",
+                destination_queue="ocr_processing",
+                celery_task_id=job.celery_task_id or str(uuid.uuid4()),
+                payload_json={"job_id": str(job.id)},
+                status=OutboxEventStatus.PENDING,
+                next_attempt_at=datetime.now(UTC) - timedelta(seconds=5),
+            )
+            db.add_all([job, ob])
+        db.commit()
+
+    # Run two concurrent outbox publishers with batch limit=1 -> SKIP LOCKED prevents doubles!
+    dispatched_lock = threading.Lock()
+    dispatched_jobs: list[uuid.UUID] = []
+
+    class _SlowCapturingDispatcher(DocumentProcessingDispatcher):
+        backend_name = "pg_slow_capture"
+
+        def dispatch(self, *, job_id: uuid.UUID, worker_fn: Callable[[uuid.UUID], None]):
+            py_time.sleep(0.15)
+            with dispatched_lock:
+                dispatched_jobs.append(job_id)
+            return DispatchResult(backend_name=self.backend_name, task_id=str(job_id))
+
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def _run_pub() -> None:
+        try:
+            barrier.wait(timeout=5)
+            publish_pending_ocr_outbox_events(
+                settings=settings,
+                session_factory=SessionFactory,
+                dispatcher=_SlowCapturingDispatcher(),
+                limit=1,
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_pub)
+    t2 = threading.Thread(target=_run_pub)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert errors == []
+    assert len(dispatched_jobs) == 2
+    assert len(set(dispatched_jobs)) == 2
+
+    # 3. Concurrent duplicate execution on same job_id deduplicates candidates safely via doc lock!
+    with SessionFactory() as db:
+        target_job_id = dispatched_jobs[0]
+
+    def _run_exec() -> None:
+        execute_ocr_processing_job(
+            target_job_id,
+            settings=settings,
+            session_factory=SessionFactory,
+            storage_backend=storage,
+        )
+
+    e1 = threading.Thread(target=_run_exec)
+    e2 = threading.Thread(target=_run_exec)
+    e1.start()
+    e2.start()
+    e1.join(timeout=15)
+    e2.join(timeout=15)
+
+    with SessionFactory() as db:
+        cands = list(
+            db.scalars(
+                select(ExtractedLabCandidate).where(
+                    ExtractedLabCandidate.document_id == doc_id
+                )
+            ).all()
+        )
+        # Never duplicates candidates even under concurrent delivery.
+        keys = [(c.page_number, c.source_text.strip()) for c in cands]
+        assert len(keys) == len(set(keys))
+
+        # 4. Concurrent stalled job recovery (SKIP LOCKED) on remaining stale doc2 job!
+        job2 = db.scalar(
+            select(DocumentProcessingJob).where(DocumentProcessingJob.document_id == doc2_id)
+        )
+        assert job2 is not None
+        job2.created_at = datetime.now(UTC) - timedelta(minutes=30)
+        db.commit()
+
+    rec_barrier = threading.Barrier(2)
+    rec_counts: list[int] = []
+    rec_lock = threading.Lock()
+
+    def _run_rec() -> None:
+        rec_barrier.wait(timeout=5)
+        with SessionFactory() as rec_db:
+            doc_user = rec_db.get(User, doctor_id)
+            assert doc_user is not None
+            res = recover_stalled_ocr_jobs(
+                rec_db,
+                settings=settings,
+                current_user=doc_user,
+                organization_id=org_id,
+                stalled_after_seconds=60,
+                requeue=False,
+            )
+            with rec_lock:
+                rec_counts.append(len(res.recovered_job_ids))
+
+    r1 = threading.Thread(target=_run_rec)
+    r2 = threading.Thread(target=_run_rec)
+    r1.start()
+    r2.start()
+    r1.join(timeout=10)
+    r2.join(timeout=10)
+    assert sum(rec_counts) == 1
+
+
+def test_postgres_0015_ai_summary_schema_persistence_and_revocation(pg_env: dict) -> None:
+    """Verify migration 0015 schema, real PostgreSQL persistence, deletion, and consent guard."""
+    from decimal import Decimal
+
+    from app.core.test_catalogue_seed import ensure_catalogue_seeded
+    from app.models import AiLabSummary, ReportValidationStatus, TestParameter
+    from app.schemas.ai_summary import GenerateAiSummaryRequest
+    from app.services.ai_summary_service import (
+        delete_ai_summary_by_id,
+        generate_patient_ai_summary,
+        get_ai_summary_by_id,
+    )
+
+    insp = inspect(pg_env["engine"])
+    assert "ai_lab_summaries" in set(insp.get_table_names())
+    ai_indexes = {idx["name"] for idx in insp.get_indexes("ai_lab_summaries")}
+    assert {
+        "ix_ai_lab_summaries_patient_gen",
+        "ix_ai_lab_summaries_org_patient_gen",
+        "ix_ai_lab_summaries_retention",
+    }.issubset(ai_indexes)
+
+    SessionFactory = pg_env["session_factory"]
+    settings: Settings = pg_env["settings"]
+    org_id: uuid.UUID = pg_env["org_id"]
+    doctor_id: uuid.UUID = pg_env["doctor_id"]
+    patient_id: uuid.UUID = pg_env["patient_id"]
+    consent_id: uuid.UUID = pg_env["consent_id"]
+
+    with SessionFactory() as db:
+        ensure_catalogue_seeded(db)
+        hgb = db.scalar(select(TestParameter).where(TestParameter.code == "HGB"))
+        assert hgb is not None
+        rpt = LaboratoryReport(
+            patient_id=patient_id,
+            organization_id=org_id,
+            lab_name="PG AI Diagnostic Lab",
+            report_code="PG-AI-101",
+            collected_at=datetime(2026, 5, 1, 9, 0, tzinfo=UTC),
+            validation_status=ReportValidationStatus.VALIDATED,
+        )
+        db.add(rpt)
+        db.flush()
+        db.add(
+            TestResult(
+                report_id=rpt.id,
+                parameter_id=hgb.id,
+                raw_parameter_name="Hemoglobin",
+                numeric_value=Decimal("14.6"),
+                unit="g/dL",
+                original_value_text="14.6",
+                original_numeric_value=Decimal("14.6"),
+                original_unit="g/dL",
+                is_verified=True,
+                approved_at=datetime(2026, 5, 1, 10, 0, tzinfo=UTC),
+            )
+        )
+        db.commit()
+
+        doctor = db.get(User, doctor_id)
+        assert doctor is not None
+        created = generate_patient_ai_summary(
+            db,
+            settings=settings,
+            current_user=doctor,
+            patient_id=patient_id,
+            request=GenerateAiSummaryRequest(),
+            organization_id_header=org_id,
+        )
+        assert created.measurement_count == 1
+        assert created.provider_name == "local_grounded"
+
+        fetched = get_ai_summary_by_id(
+            db,
+            current_user=doctor,
+            summary_id=created.id,
+            organization_id_header=org_id,
+        )
+        assert fetched.id == created.id
+
+        # Consent revocation fails closed on PostgreSQL access.
+        c = db.get(PatientConsent, consent_id)
+        assert c is not None
+        c.status = ConsentStatus.REVOKED
+        c.revoked_at = datetime.now(UTC)
+        db.commit()
+
+        with pytest.raises(AppError) as exc_info:
+            get_ai_summary_by_id(
+                db,
+                current_user=doctor,
+                summary_id=created.id,
+                organization_id_header=org_id,
+            )
+        assert exc_info.value.error_code == "consent_required"
+
+        # Restore & delete cleanly.
+        c.status = ConsentStatus.GRANTED
+        c.revoked_at = None
+        db.commit()
+
+        delete_ai_summary_by_id(
+            db,
+            current_user=doctor,
+            summary_id=created.id,
+            organization_id_header=org_id,
+        )
+        row = db.get(AiLabSummary, created.id)
+        assert row is not None and row.deleted_at is not None and row.summary_json is None

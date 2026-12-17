@@ -1,22 +1,33 @@
 """Authorization-gated OCR processing, deterministic extraction, and human-review service."""
 
 import re
+import threading
+import time
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
+from celery.exceptions import SoftTimeLimitExceeded
 from fastapi import status
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.database import SessionLocal
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, TransientOcrProcessingError
 from app.core.lab_parser import parse_lab_candidates_from_pages
 from app.core.logging import get_logger
 from app.core.ocr_engine import OcrExtractionError, extract_document_text
-from app.core.processing_queue import DocumentProcessingDispatcher, get_processing_dispatcher
+from app.core.processing_queue import (
+    BrokerDispatchError,
+    CeleryRedisProcessingDispatcher,
+    DispatchResult,
+    DocumentProcessingDispatcher,
+    LocalThreadPoolProcessingDispatcher,
+    get_processing_dispatcher,
+    inspect_celery_worker_status,
+)
 from app.core.storage import DocumentStorageBackend, get_document_storage
 from app.models.document import DocumentProcessingStatus, DocumentStatus, MedicalDocument
 from app.models.lab_report import (
@@ -30,6 +41,8 @@ from app.models.ocr import (
     CandidateReviewStatus,
     DocumentProcessingJob,
     ExtractedLabCandidate,
+    OcrDispatchOutboxEvent,
+    OutboxEventStatus,
     ProcessingJobStatus,
 )
 from app.models.organization import OrganizationRole
@@ -37,6 +50,7 @@ from app.models.user import User, UserRole
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.ocr_repository import OcrProcessingRepository
+from app.repositories.organization_repository import OrganizationRepository
 from app.repositories.patient_repository import PatientRepository
 from app.repositories.test_catalogue_repository import TestCatalogueRepository
 from app.schemas.ocr import (
@@ -49,8 +63,16 @@ from app.schemas.ocr import (
     ExtractedCandidateResponse,
     ExtractedPageTextResponse,
     ExtractedResultsListResponse,
+    OcrJobOperationalItem,
+    OcrOperationsSummaryResponse,
+    OutboxPublishBatchResponse,
+    StalledJobsRecoveryResponse,
 )
-from app.services.authorization_service import authorize_patient_clinical_access
+from app.services.authorization_service import (
+    authorize_patient_clinical_access,
+    ensure_utc,
+    verify_organization_access,
+)
 from app.services.document_service import DEFAULT_DOCUMENT_PURPOSE
 from app.services.test_catalogue_service import (
     check_unit_compatibility,
@@ -268,6 +290,45 @@ def _candidate_to_response(
     )
 
 
+def _categorize_ocr_error(error_code: str) -> str:
+    """Map an error code onto a concise, non-PHI operational failure category."""
+    mapping = {
+        "consent_or_access_revoked": "consent_or_access_revoked",
+        "document_unavailable": "document_unavailable",
+        "document_archived": "document_unavailable",
+        "document_blob_missing": "document_missing",
+        "ocr_timeout": "timeout",
+        "broker_unavailable": "broker_unavailable",
+        "max_retries_exceeded": "max_retries_exceeded",
+        "stalled_job_recovered": "stalled_recovered",
+        "transient_processing_error": "transient_error",
+    }
+    return mapping.get(error_code, error_code[:64] if error_code else "internal_error")
+
+
+def _job_to_operational_item(job: DocumentProcessingJob) -> OcrJobOperationalItem:
+    return OcrJobOperationalItem(
+        id=job.id,
+        document_id=job.document_id,
+        status=job.status,
+        processing_stage=job.processing_stage,
+        dispatcher_backend=job.dispatcher_backend,
+        queue_name=job.queue_name,
+        celery_task_id=job.celery_task_id,
+        worker_hostname=job.worker_hostname,
+        retry_count=job.retry_count,
+        max_retries=job.max_retries,
+        last_error_category=job.last_error_category,
+        error_code=job.error_code,
+        error_message_safe=job.error_message_safe,
+        processing_duration_ms=job.processing_duration_ms,
+        next_retry_at=job.next_retry_at,
+        created_at=job.created_at,
+        started_at=job.started_at,
+        completed_at=job.completed_at,
+    )
+
+
 def _job_to_response(job: DocumentProcessingJob) -> DocumentProcessingJobResponse:
     pages: list[ExtractedPageTextResponse] = []
     if isinstance(job.extracted_pages_json, list):
@@ -296,7 +357,15 @@ def _job_to_response(job: DocumentProcessingJob) -> DocumentProcessingJobRespons
         extracted_pages=pages,
         error_code=job.error_code,
         error_message_safe=job.error_message_safe,
+        last_error_category=job.last_error_category,
         retry_count=job.retry_count,
+        max_retries=job.max_retries,
+        celery_task_id=job.celery_task_id,
+        dispatcher_backend=job.dispatcher_backend,
+        queue_name=job.queue_name,
+        worker_hostname=job.worker_hostname,
+        next_retry_at=job.next_retry_at,
+        processing_duration_ms=job.processing_duration_ms,
         created_at=job.created_at,
         started_at=job.started_at,
         completed_at=job.completed_at,
@@ -379,18 +448,51 @@ def execute_ocr_processing_job(
     settings: Settings,
     session_factory: Callable[[], Session] | None = None,
     storage_backend: DocumentStorageBackend | None = None,
+    celery_task_id: str | None = None,
+    worker_hostname: str | None = None,
+    allow_retry: bool = False,
 ) -> None:
     """Execute one asynchronous OCR extraction job using an isolated database session."""
     storage = storage_backend or get_document_storage(settings)
     active_session_factory = session_factory or SessionLocal
+    perf_start = time.monotonic()
 
     with active_session_factory() as db:
         repo = OcrProcessingRepository(db)
-        job = repo.get_job_by_id(job_id)
+        now = datetime.now(UTC)
+        job = repo.get_job_by_id(job_id, for_update=True)
         if job is None:
             logger.error(
                 "OCR job record disappeared before execution",
                 extra={"extra_data": {"job_id": str(job_id)}},
+            )
+            return
+
+        if job.status in (ProcessingJobStatus.COMPLETED, ProcessingJobStatus.FAILED):
+            logger.info(
+                "Skipping already finalized OCR processing job",
+                extra={
+                    "extra_data": {
+                        "job_id": str(job.id),
+                        "status": job.status.value,
+                    }
+                },
+            )
+            return
+
+        if (
+            job.status == ProcessingJobStatus.RUNNING
+            and job.execution_lease_expires_at is not None
+            and ensure_utc(job.execution_lease_expires_at) > now
+        ):
+            logger.info(
+                "Skipping duplicate OCR delivery while active execution lease holds",
+                extra={
+                    "extra_data": {
+                        "job_id": str(job.id),
+                        "celery_task_id": celery_task_id,
+                    }
+                },
             )
             return
 
@@ -402,6 +504,9 @@ def execute_ocr_processing_job(
                 document_id=job.document_id,
                 error_code="document_unavailable",
                 safe_message="Document is missing or archived and cannot be processed.",
+                last_error_category="document_unavailable",
+                worker_hostname=worker_hostname,
+                duration_ms=max(0, int((time.monotonic() - perf_start) * 1000)),
             )
             return
 
@@ -409,9 +514,47 @@ def execute_ocr_processing_job(
             # Fail closed before touching stored bytes if consent, link, or membership was revoked.
             _verify_worker_authorization(db, doc=doc, job=job)
 
+            # Re-acquire FOR UPDATE after authorization (which commits the audit record) so
+            # concurrent redeliveries cannot both observe QUEUED and run Tesseract simultaneously.
+            claim_now = datetime.now(UTC)
+            job = repo.get_job_by_id(job_id, for_update=True)
+            if job is None or job.status in (
+                ProcessingJobStatus.COMPLETED,
+                ProcessingJobStatus.FAILED,
+            ):
+                return
+            if (
+                job.status == ProcessingJobStatus.RUNNING
+                and job.execution_lease_expires_at is not None
+                and ensure_utc(job.execution_lease_expires_at) > claim_now
+            ):
+                return
+            doc = DocumentRepository(db).get_by_id(job.document_id)
+            if doc is None or doc.document_status == DocumentStatus.ARCHIVED:
+                _persist_failed_ocr_job(
+                    db,
+                    job_id=job.id,
+                    document_id=job.document_id,
+                    error_code="document_unavailable",
+                    safe_message="Document is missing or archived and cannot be processed.",
+                    last_error_category="document_unavailable",
+                    worker_hostname=worker_hostname,
+                    duration_ms=max(0, int((time.monotonic() - perf_start) * 1000)),
+                )
+                return
+
             job.status = ProcessingJobStatus.RUNNING
             job.processing_stage = "verifying_integrity"
-            job.started_at = datetime.now(UTC)
+            if job.started_at is None:
+                job.started_at = claim_now
+            job.execution_lease_expires_at = claim_now + timedelta(
+                seconds=settings.ocr_execution_lease_seconds
+            )
+            if celery_task_id:
+                job.celery_task_id = celery_task_id
+            if worker_hostname:
+                job.worker_hostname = worker_hostname[:255]
+            job.next_retry_at = None
             doc.processing_status = DocumentProcessingStatus.PROCESSING
             db.commit()
 
@@ -448,6 +591,10 @@ def execute_ocr_processing_job(
             # Preserve all historical candidates (PENDING, EDITED, APPROVED, REJECTED) so
             # clinician edits and audit history are never silently discarded and duplicate
             # pending candidates are not created on force_reprocess=True.
+            # Acquire document row lock so candidate deduplication & insertion are serial per doc.
+            locked_doc = repo.lock_document_for_processing(doc.id)
+            if locked_doc is not None:
+                doc = locked_doc
             existing_keys = repo.list_existing_source_keys(doc.id)
             inserted_count = 0
             for candidate in parsed_candidates:
@@ -462,6 +609,7 @@ def execute_ocr_processing_job(
                     raw_test_name=candidate.test_name_original,
                     reported_unit=candidate.unit_original,
                     is_numeric=candidate.is_numeric,
+                    organization_id=doc.organization_id,
                 )
                 db.add(
                     ExtractedLabCandidate(
@@ -515,7 +663,12 @@ def execute_ocr_processing_job(
             ]
             job.error_code = None
             job.error_message_safe = None
+            job.last_error_category = None
+            job.next_retry_at = None
+            job.execution_lease_expires_at = None
             job.completed_at = datetime.now(UTC)
+            duration_ms = max(0, int((time.monotonic() - perf_start) * 1000))
+            job.processing_duration_ms = duration_ms
 
             doc.processing_status = (
                 DocumentProcessingStatus.REVIEW_REQUIRED
@@ -537,6 +690,7 @@ def execute_ocr_processing_job(
                     "candidate_count": len(parsed_candidates),
                     "inserted_candidate_count": inserted_count,
                     "extraction_method": extraction.extraction_method,
+                    "duration_ms": duration_ms,
                 },
             )
             db.commit()
@@ -548,29 +702,118 @@ def execute_ocr_processing_job(
             )[:255]
             _persist_failed_ocr_job(
                 db,
-                job_id=job.id,
-                document_id=doc.id,
+                job_id=job_id,
+                document_id=job.document_id if job is not None else doc.id,
                 error_code=err_code,
                 safe_message=safe_msg,
+                last_error_category=_categorize_ocr_error(err_code),
+                worker_hostname=worker_hostname,
+                duration_ms=max(0, int((time.monotonic() - perf_start) * 1000)),
             )
+        except (
+            TransientOcrProcessingError,
+            OperationalError,
+            InterfaceError,
+            ConnectionError,
+            TimeoutError,
+            BlockingIOError,
+        ) as exc:
+            db.rollback()
+            fresh_job = OcrProcessingRepository(db).get_job_by_id(job_id)
+            if fresh_job is None:
+                return
+            current_retries = int(fresh_job.retry_count or 0)
+            effective_max = int(
+                fresh_job.max_retries
+                if fresh_job.max_retries is not None
+                else settings.celery_task_max_retries
+            )
+            if allow_retry and current_retries < effective_max:
+                countdown = min(
+                    settings.celery_task_retry_backoff_seconds * (2**current_retries),
+                    settings.celery_task_retry_backoff_max_seconds,
+                )
+                fresh_job.status = ProcessingJobStatus.QUEUED
+                fresh_job.processing_stage = "retry_scheduled"
+                fresh_job.retry_count = current_retries + 1
+                fresh_job.next_retry_at = datetime.now(UTC) + timedelta(seconds=countdown)
+                fresh_job.execution_lease_expires_at = None
+                fresh_job.last_error_category = "transient_error"
+                fresh_job.error_code = "transient_processing_error"
+                fresh_job.error_message_safe = (
+                    "Temporary infrastructure error occurred; automatic retry scheduled."
+                )
+                if worker_hostname:
+                    fresh_job.worker_hostname = worker_hostname[:255]
+                AuditRepository(db).record(
+                    actor_user_id=fresh_job.requested_by_user_id,
+                    organization_id=fresh_job.organization_id,
+                    actor_role="system",
+                    action="ocr_processing_retry_scheduled",
+                    resource_type="document_processing_job",
+                    resource_id=str(fresh_job.id),
+                    outcome="retry_scheduled",
+                    metadata_json={
+                        "document_id": str(fresh_job.document_id),
+                        "retry_count": fresh_job.retry_count,
+                        "countdown_seconds": countdown,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                db.commit()
+                if isinstance(exc, TransientOcrProcessingError):
+                    raise TransientOcrProcessingError(
+                        str(exc),
+                        retry_countdown=countdown,
+                        max_retries=effective_max,
+                        error_category=exc.error_category,
+                    ) from exc
+                raise TransientOcrProcessingError(
+                    "Transient infrastructure error during OCR execution.",
+                    retry_countdown=countdown,
+                    max_retries=effective_max,
+                    error_category="transient_error",
+                ) from exc
+
+            err_code = (
+                "max_retries_exceeded"
+                if allow_retry and current_retries >= effective_max
+                else "transient_processing_error"
+            )
+            _persist_failed_ocr_job(
+                db,
+                job_id=job_id,
+                document_id=fresh_job.document_id,
+                error_code=err_code,
+                safe_message="Document processing failed after exhausting retry attempts.",
+                last_error_category=err_code,
+                worker_hostname=worker_hostname,
+                duration_ms=max(0, int((time.monotonic() - perf_start) * 1000)),
+            )
+        except SoftTimeLimitExceeded:
+            db.rollback()
+            raise
         except Exception as exc:
             db.rollback()
             logger.error(
                 "Unexpected OCR processing failure",
                 extra={
                     "extra_data": {
-                        "job_id": str(job.id),
-                        "document_id": str(doc.id),
+                        "job_id": str(job_id),
+                        "document_id": str(doc.id) if doc is not None else None,
                         "error_type": type(exc).__name__,
                     }
                 },
             )
             _persist_failed_ocr_job(
                 db,
-                job_id=job.id,
-                document_id=doc.id,
+                job_id=job_id,
+                document_id=doc.id if doc is not None else uuid.UUID(int=0),
                 error_code="ocr_internal_error",
                 safe_message="OCR processing could not complete safely for this document.",
+                last_error_category="internal_error",
+                worker_hostname=worker_hostname,
+                duration_ms=max(0, int((time.monotonic() - perf_start) * 1000)),
             )
 
 
@@ -581,20 +824,31 @@ def _persist_failed_ocr_job(
     document_id: uuid.UUID,
     error_code: str,
     safe_message: str,
+    last_error_category: str | None = None,
+    worker_hostname: str | None = None,
+    duration_ms: int | None = None,
+    processing_stage: str = "failed",
 ) -> None:
     """Persist failed job state and sanitized audit log safely without raw text or paths."""
     repo = OcrProcessingRepository(db)
     job = repo.get_job_by_id(job_id)
-    doc = DocumentRepository(db).get_by_id(document_id)
+    doc = DocumentRepository(db).get_by_id(job.document_id if job is not None else document_id)
     if job is None:
         return
 
     job.status = ProcessingJobStatus.FAILED
-    job.processing_stage = "failed"
+    job.processing_stage = processing_stage[:64]
     job.extracted_text = None
     job.extracted_pages_json = None
     job.error_code = error_code[:64]
     job.error_message_safe = safe_message[:255]
+    job.last_error_category = (last_error_category or _categorize_ocr_error(error_code))[:64]
+    job.next_retry_at = None
+    job.execution_lease_expires_at = None
+    if worker_hostname:
+        job.worker_hostname = worker_hostname[:255]
+    if duration_ms is not None:
+        job.processing_duration_ms = duration_ms
     job.completed_at = datetime.now(UTC)
     if doc is not None:
         doc.processing_status = DocumentProcessingStatus.FAILED
@@ -607,9 +861,78 @@ def _persist_failed_ocr_job(
         resource_type="document_processing_job",
         resource_id=str(job.id),
         outcome="failed",
-        metadata_json={"document_id": str(document_id), "error_code": error_code[:64]},
+        metadata_json={
+            "document_id": str(job.document_id),
+            "error_code": error_code[:64],
+            "error_category": job.last_error_category,
+        },
     )
     db.commit()
+
+
+def mark_ocr_job_timed_out(
+    job_id: uuid.UUID,
+    *,
+    worker_hostname: str | None = None,
+    session_factory: Callable[[], Session] | None = None,
+) -> None:
+    """Persist clean fail-closed timeout state when Celery hits SoftTimeLimitExceeded."""
+    active_session_factory = session_factory or SessionLocal
+    try:
+        with active_session_factory() as db:
+            job = OcrProcessingRepository(db).get_job_by_id(job_id)
+            if job is None or job.status in (
+                ProcessingJobStatus.COMPLETED,
+                ProcessingJobStatus.FAILED,
+            ):
+                return
+            _persist_failed_ocr_job(
+                db,
+                job_id=job.id,
+                document_id=job.document_id,
+                error_code="ocr_timeout",
+                safe_message="Document processing exceeded the allowed execution time limit.",
+                last_error_category="timeout",
+                worker_hostname=worker_hostname,
+                processing_stage="timed_out",
+            )
+    except SQLAlchemyError as exc:
+        logger.error(
+            "Unable to persist OCR timeout state",
+            extra={"extra_data": {"job_id": str(job_id), "error_type": type(exc).__name__}},
+        )
+
+
+def mark_ocr_job_max_retries_exceeded(
+    job_id: uuid.UUID,
+    *,
+    worker_hostname: str | None = None,
+    session_factory: Callable[[], Session] | None = None,
+) -> None:
+    """Persist terminal failure after Celery exhausts exponential backoff retries."""
+    active_session_factory = session_factory or SessionLocal
+    try:
+        with active_session_factory() as db:
+            job = OcrProcessingRepository(db).get_job_by_id(job_id)
+            if job is None or job.status in (
+                ProcessingJobStatus.COMPLETED,
+                ProcessingJobStatus.FAILED,
+            ):
+                return
+            _persist_failed_ocr_job(
+                db,
+                job_id=job.id,
+                document_id=job.document_id,
+                error_code="max_retries_exceeded",
+                safe_message="Document processing failed after exhausting maximum retry attempts.",
+                last_error_category="max_retries_exceeded",
+                worker_hostname=worker_hostname,
+            )
+    except SQLAlchemyError as exc:
+        logger.error(
+            "Unable to persist max-retries OCR failure state",
+            extra={"extra_data": {"job_id": str(job_id), "error_type": type(exc).__name__}},
+        )
 
 
 def request_document_processing(
@@ -702,7 +1025,15 @@ def request_document_processing(
         # Trigger explicit 503 fail-closed error before persisting an orphaned queued job.
         active_dispatcher.dispatch(job_id=uuid.uuid4(), worker_fn=lambda _id: None)
 
+    planned_task_id = str(uuid.uuid4())
+    target_queue = (
+        settings.celery_task_default_queue
+        if active_dispatcher.backend_name == "celery_redis"
+        else "local_thread_pool"
+    )
+
     job = DocumentProcessingJob(
+        id=uuid.uuid4(),
         document_id=doc.id,
         organization_id=org_id,
         patient_id=doc.patient_id,
@@ -711,11 +1042,33 @@ def request_document_processing(
         status=ProcessingJobStatus.QUEUED,
         processing_stage="queued",
         retry_count=prior_attempts,
+        max_retries=settings.celery_task_max_retries,
+        celery_task_id=planned_task_id,
+        dispatcher_backend=active_dispatcher.backend_name,
+        queue_name=target_queue,
+    )
+    outbox_event = OcrDispatchOutboxEvent(
+        job_id=job.id,
+        organization_id=org_id,
+        event_type="ocr.dispatch_requested",
+        destination_queue=target_queue,
+        celery_task_id=planned_task_id,
+        payload_json={
+            "job_id": str(job.id),
+            "celery_task_id": planned_task_id,
+            "queue_name": target_queue,
+        },
+        status=OutboxEventStatus.PENDING,
+        attempt_count=0,
+        max_attempts=settings.ocr_outbox_max_attempts,
+        next_attempt_at=datetime.now(UTC),
     )
     doc.processing_status = DocumentProcessingStatus.PROCESSING
 
     try:
         db.add(job)
+        db.flush()
+        db.add(outbox_event)
         db.flush()
         AuditRepository(db).record(
             actor_user_id=current_user.id,
@@ -730,6 +1083,9 @@ def request_document_processing(
                 "document_id": str(doc.id),
                 "retry_count": prior_attempts,
                 "dispatcher": active_dispatcher.backend_name,
+                "queue_name": target_queue,
+                "celery_task_id": planned_task_id,
+                "outbox_event_id": str(outbox_event.id),
             },
         )
         db.commit()
@@ -761,23 +1117,285 @@ def request_document_processing(
 
     db.refresh(job)
 
-    future = active_dispatcher.dispatch(
-        job_id=job.id,
-        worker_fn=lambda dispatched_job_id: execute_ocr_processing_job(
-            dispatched_job_id,
-            settings=settings,
-            session_factory=session_factory,
-            storage_backend=storage_backend,
-        ),
+    _, future_to_wait = _publish_outbox_batch_internal(
+        db,
+        settings=settings,
+        dispatcher=active_dispatcher,
+        session_factory=session_factory,
+        storage_backend=storage_backend,
+        target_outbox_id=outbox_event.id,
+        wait_for_completion=wait_for_completion,
     )
-    if wait_for_completion and future is not None:
-        future.result(timeout=float(settings.ocr_job_timeout_seconds + 5))
+
+    if wait_for_completion and future_to_wait is not None:
+        future_to_wait.result(timeout=float(settings.ocr_job_timeout_seconds + 5))
+        db.expire_all()
+        refreshed = repo.get_job_by_id(job.id)
+        if refreshed is not None:
+            return _job_to_response(refreshed)
+    else:
         db.expire_all()
         refreshed = repo.get_job_by_id(job.id)
         if refreshed is not None:
             return _job_to_response(refreshed)
 
     return _job_to_response(job)
+
+
+def _publish_outbox_batch_internal(
+    db: Session,
+    *,
+    settings: Settings,
+    dispatcher: DocumentProcessingDispatcher | None = None,
+    session_factory: Callable[[], Session] | None = None,
+    storage_backend: DocumentStorageBackend | None = None,
+    organization_id: uuid.UUID | None = None,
+    target_outbox_id: uuid.UUID | None = None,
+    limit: int | None = None,
+    wait_for_completion: bool = False,
+) -> tuple[OutboxPublishBatchResponse | None, object | None]:
+    """Claim and publish eligible transactional outbox events using FOR UPDATE SKIP LOCKED."""
+    active_dispatcher = dispatcher or get_processing_dispatcher(settings)
+    repo = OcrProcessingRepository(db)
+    now = datetime.now(UTC)
+    batch_limit = limit or settings.ocr_outbox_batch_size
+
+    events = repo.claim_pending_outbox_events(
+        now=now,
+        limit=batch_limit,
+        organization_id=organization_id,
+        target_outbox_id=target_outbox_id,
+    )
+    published_ids: list[uuid.UUID] = []
+    retry_ids: list[uuid.UUID] = []
+    failed_ids: list[uuid.UUID] = []
+    tracked_future = None
+
+    if active_dispatcher.backend_name == "celery_unconfigured":
+        return (
+            OutboxPublishBatchResponse(
+                organization_id=organization_id or uuid.UUID(int=0),
+                published_job_ids=[],
+                retry_scheduled_job_ids=[],
+                failed_job_ids=[],
+            ),
+            None,
+        )
+
+    for event in events:
+        job = repo.get_job_by_id(event.job_id)
+        if job is None or job.status != ProcessingJobStatus.QUEUED:
+            event.status = OutboxEventStatus.CANCELLED
+            event.last_error_category = "job_not_queued"
+            continue
+
+        payload_job_id = uuid.UUID(str(event.payload_json.get("job_id", event.job_id)))
+        task_id = str(event.payload_json.get("celery_task_id", event.celery_task_id))
+        queue_name = str(event.payload_json.get("queue_name", event.destination_queue))
+
+        def _worker_cb(
+            dispatched_job_id: uuid.UUID,
+            *,
+            bound_task_id: str = task_id,
+        ) -> None:
+            execute_ocr_processing_job(
+                dispatched_job_id,
+                settings=settings,
+                session_factory=session_factory,
+                storage_backend=storage_backend,
+                celery_task_id=bound_task_id,
+            )
+
+        event.attempt_count = int(event.attempt_count or 0) + 1
+        event.last_attempt_at = now
+        try:
+            if isinstance(
+                active_dispatcher,
+                (CeleryRedisProcessingDispatcher, LocalThreadPoolProcessingDispatcher),
+            ):
+                dispatch_result = active_dispatcher.dispatch(
+                    job_id=payload_job_id,
+                    task_id=task_id,
+                    queue_name=queue_name,
+                    worker_fn=_worker_cb,
+                )
+            else:
+                dispatch_result = active_dispatcher.dispatch(
+                    job_id=payload_job_id,
+                    worker_fn=_worker_cb,
+                )
+            event.status = OutboxEventStatus.PUBLISHED
+            event.published_at = datetime.now(UTC)
+            event.next_attempt_at = None
+            event.last_error_category = None
+            event.last_error_safe = None
+            if job.processing_stage == "awaiting_broker_relay":
+                job.processing_stage = "queued"
+                job.last_error_category = None
+            AuditRepository(db).record(
+                actor_user_id=job.requested_by_user_id,
+                organization_id=job.organization_id,
+                actor_role="system",
+                action="ocr_outbox_published",
+                resource_type="ocr_dispatch_outbox_event",
+                resource_id=str(event.id),
+                outcome="success",
+                metadata_json={
+                    "job_id": str(job.id),
+                    "attempt_count": event.attempt_count,
+                    "queue_name": queue_name,
+                },
+            )
+            published_ids.append(job.id)
+            if wait_for_completion and isinstance(dispatch_result, DispatchResult):
+                tracked_future = dispatch_result.future
+            elif wait_for_completion and dispatch_result is not None:
+                tracked_future = dispatch_result
+        except BrokerDispatchError:
+            effective_max = int(event.max_attempts or settings.ocr_outbox_max_attempts)
+            if event.attempt_count < effective_max:
+                delay = min(
+                    settings.ocr_outbox_retry_backoff_seconds * (2 ** (event.attempt_count - 1)),
+                    settings.ocr_outbox_retry_backoff_max_seconds,
+                )
+                event.status = OutboxEventStatus.RETRY_PENDING
+                event.next_attempt_at = now + timedelta(seconds=delay)
+                event.last_error_category = "broker_unavailable"
+                event.last_error_safe = (
+                    "Broker temporarily unavailable; outbox relay retry scheduled."
+                )
+                job.processing_stage = "awaiting_broker_relay"
+                job.last_error_category = "broker_unavailable"
+                AuditRepository(db).record(
+                    actor_user_id=job.requested_by_user_id,
+                    organization_id=job.organization_id,
+                    actor_role="system",
+                    action="ocr_outbox_retry_scheduled",
+                    resource_type="ocr_dispatch_outbox_event",
+                    resource_id=str(event.id),
+                    outcome="retry_scheduled",
+                    metadata_json={
+                        "job_id": str(job.id),
+                        "attempt_count": event.attempt_count,
+                        "countdown_seconds": delay,
+                    },
+                )
+                retry_ids.append(job.id)
+            else:
+                event.status = OutboxEventStatus.FAILED
+                event.next_attempt_at = None
+                event.last_error_category = "broker_unavailable"
+                event.last_error_safe = (
+                    "Exhausted outbox publication attempts while broker remained unavailable."
+                )
+                job.status = ProcessingJobStatus.FAILED
+                job.processing_stage = "failed"
+                job.error_code = "broker_unavailable"
+                job.error_message_safe = (
+                    "Background OCR broker remained unavailable across outbox retry attempts."
+                )
+                job.last_error_category = "broker_unavailable"
+                job.completed_at = datetime.now(UTC)
+                doc = DocumentRepository(db).get_by_id(job.document_id)
+                if doc is not None:
+                    doc.processing_status = DocumentProcessingStatus.FAILED
+                AuditRepository(db).record(
+                    actor_user_id=job.requested_by_user_id,
+                    organization_id=job.organization_id,
+                    actor_role="system",
+                    action="ocr_outbox_publish_failed",
+                    resource_type="ocr_dispatch_outbox_event",
+                    resource_id=str(event.id),
+                    outcome="failed",
+                    metadata_json={
+                        "job_id": str(job.id),
+                        "attempt_count": event.attempt_count,
+                        "error_category": "broker_unavailable",
+                    },
+                )
+                failed_ids.append(job.id)
+
+    if events:
+        db.commit()
+
+    return (
+        OutboxPublishBatchResponse(
+            organization_id=organization_id or uuid.UUID(int=0),
+            published_job_ids=published_ids,
+            retry_scheduled_job_ids=retry_ids,
+            failed_job_ids=failed_ids,
+        ),
+        tracked_future,
+    )
+
+
+def publish_pending_ocr_outbox_events(
+    *,
+    settings: Settings,
+    session_factory: Callable[[], Session] | None = None,
+    dispatcher: DocumentProcessingDispatcher | None = None,
+    storage_backend: DocumentStorageBackend | None = None,
+    limit: int | None = None,
+) -> OutboxPublishBatchResponse:
+    """Discover and publish due pending outbox events across PostgreSQL cleanly."""
+    active_session_factory = session_factory or SessionLocal
+    with active_session_factory() as db:
+        result, _ = _publish_outbox_batch_internal(
+            db,
+            settings=settings,
+            dispatcher=dispatcher,
+            session_factory=active_session_factory,
+            storage_backend=storage_backend,
+            limit=limit,
+        )
+        assert result is not None
+        return result
+
+
+def run_outbox_relay_loop(*, stop_event: threading.Event) -> None:
+    """Background PostgreSQL transactional outbox publisher loop for distributed workers."""
+    from app.core.config import get_settings
+
+    while not stop_event.is_set():
+        settings = get_settings()
+        try:
+            publish_pending_ocr_outbox_events(settings=settings)
+        except Exception as exc:
+            logger.warning(
+                "Transactional outbox relay pass encountered error",
+                extra={"extra_data": {"error_type": type(exc).__name__}},
+            )
+        stop_event.wait(timeout=float(settings.ocr_outbox_poll_interval_seconds))
+
+
+def trigger_outbox_publish_for_organization(
+    db: Session,
+    *,
+    settings: Settings,
+    current_user: User,
+    organization_id: uuid.UUID | None = None,
+    ip_address_hash: str | None = None,
+    dispatcher: DocumentProcessingDispatcher | None = None,
+    session_factory: Callable[[], Session] | None = None,
+    storage_backend: DocumentStorageBackend | None = None,
+) -> OutboxPublishBatchResponse:
+    """Organization-scoped operational trigger to relay pending OCR outbox events."""
+    org_ctx = _resolve_ocr_org_context(
+        db,
+        current_user=current_user,
+        organization_id=organization_id,
+        ip_address_hash=ip_address_hash,
+    )
+    result, _ = _publish_outbox_batch_internal(
+        db,
+        settings=settings,
+        dispatcher=dispatcher,
+        session_factory=session_factory,
+        storage_backend=storage_backend,
+        organization_id=org_ctx.organization.id,
+    )
+    assert result is not None
+    return result
 
 
 def get_document_processing_status(
@@ -869,7 +1487,9 @@ def _authorize_candidate_review(
 ) -> tuple[ExtractedLabCandidate, MedicalDocument, str, uuid.UUID, str | None]:
     """Authorize clinical staff for editing, approving, or rejecting an OCR candidate."""
     repo = OcrProcessingRepository(db)
-    candidate = repo.get_candidate_by_id(candidate_id, for_update=for_update)
+    # Lookup without lock first: _authorize_document_for_ocr commits the clinical-access audit row,
+    # which would release an earlier FOR UPDATE lock before callers mutate the candidate.
+    candidate = repo.get_candidate_by_id(candidate_id, for_update=False)
     if candidate is None:
         _record_ocr_access_denied(
             db,
@@ -899,6 +1519,15 @@ def _authorize_candidate_review(
         purpose=purpose,
         ip_address_hash=ip_address_hash,
     )
+    if for_update:
+        candidate = repo.get_candidate_by_id(candidate_id, for_update=True)
+        doc = DocumentRepository(db).get_by_id(candidate.document_id) if candidate else None
+        if candidate is None or doc is None:
+            raise AppError(
+                "You are not authorized to access this extracted candidate.",
+                status_code=status.HTTP_403_FORBIDDEN,
+                error_code="ocr_access_denied",
+            )
     if doc.document_status == DocumentStatus.ARCHIVED:
         _record_ocr_access_denied(
             db,
@@ -969,9 +1598,13 @@ def edit_extracted_candidate(
         for_update=True,
     )
 
-    if candidate.review_status in (
-        CandidateReviewStatus.APPROVED,
-        CandidateReviewStatus.REJECTED,
+    if (
+        candidate.review_status
+        in (
+            CandidateReviewStatus.APPROVED,
+            CandidateReviewStatus.REJECTED,
+        )
+        or OcrProcessingRepository(db).find_confirmed_result_by_candidate(candidate.id) is not None
     ):
         raise AppError(
             "Reviewed candidates that have already been approved or rejected cannot be edited.",
@@ -1046,6 +1679,7 @@ def edit_extracted_candidate(
             raw_test_name=candidate.test_name_original,
             reported_unit=candidate.unit_original,
             is_numeric=candidate.is_numeric,
+            organization_id=org_id,
         )
         candidate.suggested_parameter_id = suggestion.suggested_parameter_id
         candidate.mapping_status = suggestion.mapping_status
@@ -1095,7 +1729,10 @@ def review_candidate_mapping(
         for_update=True,
     )
 
-    if candidate.review_status == CandidateReviewStatus.APPROVED:
+    if (
+        candidate.review_status == CandidateReviewStatus.APPROVED
+        or OcrProcessingRepository(db).find_confirmed_result_by_candidate(candidate.id) is not None
+    ):
         raise AppError(
             "Canonical mapping cannot be altered after clinical result approval.",
             status_code=status.HTTP_409_CONFLICT,
@@ -1132,6 +1769,12 @@ def review_candidate_mapping(
                 "Selected canonical test parameter does not exist or is inactive.",
                 status_code=status.HTTP_404_NOT_FOUND,
                 error_code="test_parameter_not_found",
+            )
+        if param.organization_id is not None and param.organization_id != org_id:
+            raise AppError(
+                "Cross-organization canonical test mapping is prohibited.",
+                status_code=status.HTTP_403_FORBIDDEN,
+                error_code="cross_tenant_access_denied",
             )
         if request.convert_to_standard_unit:
             # Validate upfront so invalid/qualitative/missing-unit conversions fail closed.
@@ -1318,6 +1961,15 @@ def approve_extracted_candidate(
                 status_code=status.HTTP_404_NOT_FOUND,
                 error_code="test_parameter_not_found",
             )
+        if (
+            confirmed_param.organization_id is not None
+            and confirmed_param.organization_id != org_id
+        ):
+            raise AppError(
+                "Cross-organization canonical test mapping is prohibited.",
+                status_code=status.HTTP_403_FORBIDDEN,
+                error_code="cross_tenant_access_denied",
+            )
         candidate.mapped_parameter_id = confirmed_param.id
         candidate.normalized_test_name = confirmed_param.name
         candidate.mapping_status = "confirmed"
@@ -1340,6 +1992,15 @@ def approve_extracted_candidate(
                 status_code=status.HTTP_404_NOT_FOUND,
                 error_code="test_parameter_not_found",
             )
+        if (
+            confirmed_param.organization_id is not None
+            and confirmed_param.organization_id != org_id
+        ):
+            raise AppError(
+                "Cross-organization canonical test mapping is prohibited.",
+                status_code=status.HTTP_403_FORBIDDEN,
+                error_code="cross_tenant_access_denied",
+            )
         candidate.mapped_parameter_id = confirmed_param.id
         candidate.normalized_test_name = confirmed_param.name
         candidate.mapping_status = "confirmed"
@@ -1347,6 +2008,16 @@ def approve_extracted_candidate(
         candidate.mapped_at = now
     elif candidate.mapped_parameter_id is not None:
         confirmed_param = cat_repo.get_parameter_by_id(candidate.mapped_parameter_id)
+        if (
+            confirmed_param is not None
+            and confirmed_param.organization_id is not None
+            and confirmed_param.organization_id != org_id
+        ):
+            raise AppError(
+                "Cross-organization canonical test mapping is prohibited.",
+                status_code=status.HTTP_403_FORBIDDEN,
+                error_code="cross_tenant_access_denied",
+            )
 
     apply_conversion = (
         request.convert_to_standard_unit
@@ -1510,7 +2181,11 @@ def reject_extracted_candidate(
         for_update=True,
     )
 
-    if candidate.review_status == CandidateReviewStatus.APPROVED:
+    if (
+        candidate.review_status == CandidateReviewStatus.APPROVED
+        or candidate.confirmed_test_result_id is not None
+        or OcrProcessingRepository(db).find_confirmed_result_by_candidate(candidate.id) is not None
+    ):
         raise AppError(
             "Approved laboratory results cannot be rejected retroactively.",
             status_code=status.HTTP_409_CONFLICT,
@@ -1558,3 +2233,329 @@ def reject_extracted_candidate(
     db.commit()
     db.refresh(candidate)
     return _candidate_to_response(db, candidate)
+
+
+def _resolve_ocr_org_context(
+    db: Session,
+    *,
+    current_user: User,
+    organization_id: uuid.UUID | None,
+    ip_address_hash: str | None = None,
+):
+    """Resolve explicit or single active organization context for OCR operational endpoints."""
+    resolved_org_id = organization_id
+    if resolved_org_id is None:
+        active_memberships = OrganizationRepository(db).list_active_memberships_for_user(
+            current_user.id
+        )
+        if len(active_memberships) == 1:
+            resolved_org_id = active_memberships[0].organization_id
+
+    return verify_organization_access(
+        db,
+        current_user=current_user,
+        organization_id=resolved_org_id,
+        allowed_org_roles=OCR_PROCESSING_ROLES,
+        ip_address_hash=ip_address_hash,
+    )
+
+
+def get_ocr_operations_summary(
+    db: Session,
+    *,
+    settings: Settings,
+    current_user: User,
+    organization_id: uuid.UUID | None = None,
+    ip_address_hash: str | None = None,
+) -> OcrOperationsSummaryResponse:
+    """Return non-PHI Celery/Redis queue health and org-scoped job operational summary."""
+    org_ctx = _resolve_ocr_org_context(
+        db,
+        current_user=current_user,
+        organization_id=organization_id,
+        ip_address_hash=ip_address_hash,
+    )
+    repo = OcrProcessingRepository(db)
+    cutoff = datetime.now(UTC) - timedelta(seconds=settings.ocr_stalled_job_timeout_seconds)
+    summary = repo.summarize_organization_jobs(org_ctx.organization.id, stalled_cutoff=cutoff)
+    outbox_summary = repo.summarize_organization_outbox(org_ctx.organization.id)
+    active_jobs = repo.list_active_jobs_for_organization(org_ctx.organization.id, limit=50)
+    recent_failed = repo.list_recent_failed_jobs_for_organization(
+        org_ctx.organization.id, limit=20
+    )
+    worker_status = inspect_celery_worker_status(settings)
+
+    return OcrOperationsSummaryResponse(
+        organization_id=org_ctx.organization.id,
+        worker_status=worker_status,
+        queued_count=int(summary["queued_count"] or 0),
+        running_count=int(summary["running_count"] or 0),
+        completed_count=int(summary["completed_count"] or 0),
+        failed_count=int(summary["failed_count"] or 0),
+        stalled_count=int(summary["stalled_count"] or 0),
+        total_retries=int(summary["total_retries"] or 0),
+        average_duration_ms=summary["average_duration_ms"],
+        outbox_pending_count=outbox_summary["outbox_pending_count"],
+        outbox_retry_pending_count=outbox_summary["outbox_retry_pending_count"],
+        outbox_failed_count=outbox_summary["outbox_failed_count"],
+        recent_failed_jobs=[_job_to_operational_item(item) for item in recent_failed],
+        active_jobs=[_job_to_operational_item(item) for item in active_jobs],
+    )
+
+
+def retry_failed_ocr_job(
+    db: Session,
+    *,
+    settings: Settings,
+    current_user: User,
+    job_id: uuid.UUID,
+    organization_id_header: uuid.UUID | None = None,
+    purpose: str = DEFAULT_DOCUMENT_PURPOSE,
+    ip_address_hash: str | None = None,
+    dispatcher: DocumentProcessingDispatcher | None = None,
+    session_factory: Callable[[], Session] | None = None,
+    storage_backend: DocumentStorageBackend | None = None,
+    wait_for_completion: bool = False,
+) -> DocumentProcessingJobResponse:
+    """Safely enqueue a new job for a failed OCR job while preserving historical records."""
+    repo = OcrProcessingRepository(db)
+    existing_job = repo.get_job_by_id(job_id)
+    if existing_job is None:
+        _record_ocr_access_denied(
+            db,
+            actor_user_id=current_user.id,
+            actor_role=current_user.role.value,
+            organization_id=organization_id_header,
+            resource_type="document_processing_job",
+            resource_id=str(job_id),
+            operation="ocr.job.retry",
+            reason="job_not_found",
+            ip_address_hash=ip_address_hash,
+        )
+        raise AppError(
+            "You are not authorized to retry this OCR processing job.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code="ocr_access_denied",
+        )
+
+    doc, actor_role, org_id, _org_name, _ = _authorize_document_for_ocr(
+        db,
+        current_user=current_user,
+        document_id=existing_job.document_id,
+        organization_id_header=organization_id_header,
+        operation="ocr.job.retry",
+        allow_owning_patient_read=False,
+        purpose=purpose,
+        ip_address_hash=ip_address_hash,
+    )
+    if existing_job.organization_id != org_id:
+        _record_ocr_access_denied(
+            db,
+            actor_user_id=current_user.id,
+            actor_role=actor_role,
+            organization_id=org_id,
+            resource_type="document_processing_job",
+            resource_id=str(existing_job.id),
+            operation="ocr.job.retry",
+            reason="organization_mismatch",
+            ip_address_hash=ip_address_hash,
+        )
+        raise AppError(
+            "Cross-organization OCR job retry denied.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code="ocr_access_denied",
+        )
+
+    if existing_job.status != ProcessingJobStatus.FAILED:
+        raise AppError(
+            "Only failed OCR processing jobs can be manually retried.",
+            status_code=status.HTTP_409_CONFLICT,
+            error_code="job_not_failed",
+        )
+
+    AuditRepository(db).record(
+        actor_user_id=current_user.id,
+        organization_id=org_id,
+        actor_role=actor_role,
+        action="ocr_job_manual_retry_requested",
+        resource_type="document_processing_job",
+        resource_id=str(existing_job.id),
+        outcome="success",
+        ip_address_hash=ip_address_hash,
+        metadata_json={"document_id": str(doc.id), "previous_status": existing_job.status.value},
+    )
+    db.commit()
+
+    return request_document_processing(
+        db,
+        settings=settings,
+        current_user=current_user,
+        document_id=doc.id,
+        force_reprocess=True,
+        organization_id_header=org_id,
+        purpose=purpose,
+        ip_address_hash=ip_address_hash,
+        dispatcher=dispatcher,
+        session_factory=session_factory,
+        storage_backend=storage_backend,
+        wait_for_completion=wait_for_completion,
+    )
+
+
+def recover_stalled_ocr_jobs(
+    db: Session,
+    *,
+    settings: Settings,
+    current_user: User,
+    organization_id: uuid.UUID | None = None,
+    stalled_after_seconds: int | None = None,
+    requeue: bool = False,
+    ip_address_hash: str | None = None,
+    dispatcher: DocumentProcessingDispatcher | None = None,
+    session_factory: Callable[[], Session] | None = None,
+    storage_backend: DocumentStorageBackend | None = None,
+) -> StalledJobsRecoveryResponse:
+    """Safely mark stalled OCR jobs as failed and optionally re-queue eligible documents."""
+    org_ctx = _resolve_ocr_org_context(
+        db,
+        current_user=current_user,
+        organization_id=organization_id,
+        ip_address_hash=ip_address_hash,
+    )
+    repo = OcrProcessingRepository(db)
+    timeout_seconds = stalled_after_seconds or settings.ocr_stalled_job_timeout_seconds
+    cutoff = datetime.now(UTC) - timedelta(seconds=timeout_seconds)
+
+    active_jobs = repo.list_active_jobs_for_organization(org_ctx.organization.id, limit=200)
+    stalled_jobs = repo.list_stalled_jobs_for_organization(
+        org_ctx.organization.id, stalled_cutoff=cutoff, skip_locked=True
+    )
+
+    recovered_ids: list[uuid.UUID] = []
+    republished_outbox_job_ids: list[uuid.UUID] = []
+    candidate_requeue_docs: list[tuple[uuid.UUID, str]] = []
+    outbox_ids_to_republish: list[tuple[uuid.UUID, uuid.UUID]] = []
+    now = datetime.now(UTC)
+
+    for stalled_job in stalled_jobs:
+        if stalled_job.status in (ProcessingJobStatus.COMPLETED, ProcessingJobStatus.FAILED):
+            continue
+
+        active_outboxes = repo.list_active_outbox_for_job(stalled_job.id, for_update=True)
+        if stalled_job.status == ProcessingJobStatus.QUEUED and active_outboxes and requeue:
+            for ob in active_outboxes:
+                ob.next_attempt_at = now
+                outbox_ids_to_republish.append((stalled_job.id, ob.id))
+            AuditRepository(db).record(
+                actor_user_id=current_user.id,
+                organization_id=org_ctx.organization.id,
+                actor_role=org_ctx.membership.role.value,
+                action="ocr_stalled_outbox_republish_requested",
+                resource_type="document_processing_job",
+                resource_id=str(stalled_job.id),
+                outcome="success",
+                ip_address_hash=ip_address_hash,
+                metadata_json={"document_id": str(stalled_job.document_id)},
+            )
+            continue
+
+        for ob in active_outboxes:
+            ob.status = OutboxEventStatus.CANCELLED
+            ob.last_error_category = "stalled_recovered"
+            ob.last_error_safe = "Cancelled during stalled job recovery."
+
+        if stalled_job.status == ProcessingJobStatus.QUEUED:
+            failure_category = (
+                "stalled_unpublished" if active_outboxes else "stalled_queued_lost"
+            )
+        else:
+            failure_category = "stalled_worker_lost"
+
+        stalled_job.status = ProcessingJobStatus.FAILED
+        stalled_job.processing_stage = "failed"
+        stalled_job.error_code = "stalled_job_recovered"
+        stalled_job.last_error_category = failure_category
+        stalled_job.error_message_safe = (
+            "Processing job exceeded stalled timeout window and was recovered."
+        )
+        stalled_job.completed_at = now
+        stalled_job.next_retry_at = None
+        stalled_job.execution_lease_expires_at = None
+        doc = DocumentRepository(db).get_by_id(stalled_job.document_id)
+        if doc is not None:
+            doc.processing_status = DocumentProcessingStatus.FAILED
+            candidate_requeue_docs.append((doc.id, stalled_job.purpose or DEFAULT_DOCUMENT_PURPOSE))
+
+        AuditRepository(db).record(
+            actor_user_id=current_user.id,
+            organization_id=org_ctx.organization.id,
+            actor_role=org_ctx.membership.role.value,
+            action="ocr_stalled_job_recovered",
+            resource_type="document_processing_job",
+            resource_id=str(stalled_job.id),
+            outcome="success",
+            ip_address_hash=ip_address_hash,
+            metadata_json={
+                "document_id": str(stalled_job.document_id),
+                "timeout_seconds": timeout_seconds,
+                "failure_category": failure_category,
+                "requeue_requested": requeue,
+            },
+        )
+        recovered_ids.append(stalled_job.id)
+
+    db.commit()
+
+    for _stalled_job_id, outbox_id in outbox_ids_to_republish:
+        pub_result, _ = _publish_outbox_batch_internal(
+            db,
+            settings=settings,
+            dispatcher=dispatcher,
+            session_factory=session_factory,
+            storage_backend=storage_backend,
+            organization_id=org_ctx.organization.id,
+            target_outbox_id=outbox_id,
+        )
+        if pub_result is not None:
+            republished_outbox_job_ids.extend(pub_result.published_job_ids)
+
+    requeued_ids: list[uuid.UUID] = []
+    if requeue and candidate_requeue_docs:
+        seen_docs: set[uuid.UUID] = set()
+        for doc_id, job_purpose in candidate_requeue_docs:
+            if doc_id in seen_docs:
+                continue
+            seen_docs.add(doc_id)
+            try:
+                new_job = request_document_processing(
+                    db,
+                    settings=settings,
+                    current_user=current_user,
+                    document_id=doc_id,
+                    force_reprocess=True,
+                    organization_id_header=org_ctx.organization.id,
+                    purpose=job_purpose,
+                    ip_address_hash=ip_address_hash,
+                    dispatcher=dispatcher,
+                    session_factory=session_factory,
+                    storage_backend=storage_backend,
+                )
+                requeued_ids.append(new_job.id)
+            except AppError as exc:
+                logger.info(
+                    "Skipped requeue during stalled job recovery",
+                    extra={
+                        "extra_data": {
+                            "document_id": str(doc_id),
+                            "error_code": exc.error_code,
+                        }
+                    },
+                )
+
+    return StalledJobsRecoveryResponse(
+        organization_id=org_ctx.organization.id,
+        scanned_active_jobs=len(active_jobs),
+        recovered_job_ids=recovered_ids,
+        requeued_job_ids=requeued_ids,
+        republished_outbox_job_ids=republished_outbox_job_ids,
+    )

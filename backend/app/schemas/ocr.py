@@ -46,7 +46,15 @@ class DocumentProcessingJobResponse(BaseModel):
     extracted_pages: list[ExtractedPageTextResponse] = Field(default_factory=list)
     error_code: str | None = None
     error_message_safe: str | None = None
+    last_error_category: str | None = None
     retry_count: int
+    max_retries: int = 3
+    celery_task_id: str | None = None
+    dispatcher_backend: str | None = None
+    queue_name: str | None = None
+    worker_hostname: str | None = None
+    next_retry_at: datetime | None = None
+    processing_duration_ms: int | None = None
     created_at: datetime
     started_at: datetime | None = None
     completed_at: datetime | None = None
@@ -196,3 +204,89 @@ class CandidateApproveResponse(BaseModel):
 
     candidate: ExtractedCandidateResponse
     confirmed_result: ConfirmedTestResultSummary
+
+
+class OcrJobOperationalItem(BaseModel):
+    """Non-PHI operational view of an OCR background processing job."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    document_id: uuid.UUID
+    status: ProcessingJobStatus
+    processing_stage: str
+    dispatcher_backend: str | None = None
+    queue_name: str | None = None
+    celery_task_id: str | None = None
+    worker_hostname: str | None = None
+    retry_count: int
+    max_retries: int = 3
+    last_error_category: str | None = None
+    error_code: str | None = None
+    error_message_safe: str | None = None
+    processing_duration_ms: int | None = None
+    next_retry_at: datetime | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+class OcrWorkerStatusResponse(BaseModel):
+    """Non-PHI live Celery broker and worker availability probe."""
+
+    backend: str
+    queue_name: str
+    broker_reachable: bool | None = None
+    worker_available: bool | None = None
+    active_workers: int = 0
+    active_worker_tasks: int = 0
+    reserved_worker_tasks: int = 0
+    redis_queue_depth: int | None = None
+    status_detail: str | None = None
+
+
+class OcrOperationsSummaryResponse(BaseModel):
+    """Organization-scoped operational summary of background OCR jobs (zero PHI)."""
+
+    organization_id: uuid.UUID
+    worker_status: OcrWorkerStatusResponse
+    queued_count: int
+    running_count: int
+    completed_count: int
+    failed_count: int
+    stalled_count: int
+    total_retries: int
+    average_duration_ms: int | None = None
+    outbox_pending_count: int = 0
+    outbox_retry_pending_count: int = 0
+    outbox_failed_count: int = 0
+    recent_failed_jobs: list[OcrJobOperationalItem] = Field(default_factory=list)
+    active_jobs: list[OcrJobOperationalItem] = Field(default_factory=list)
+
+
+class StalledJobsRecoveryRequest(BaseModel):
+    """Optional timeout override and re-queue option for stalled OCR job recovery."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stalled_after_seconds: int | None = Field(default=None, ge=30, le=3600)
+    requeue: bool = False
+
+
+class StalledJobsRecoveryResponse(BaseModel):
+    """Result summary for organization-scoped stalled OCR job recovery."""
+
+    organization_id: uuid.UUID
+    scanned_active_jobs: int
+    recovered_job_ids: list[uuid.UUID] = Field(default_factory=list)
+    requeued_job_ids: list[uuid.UUID] = Field(default_factory=list)
+    republished_outbox_job_ids: list[uuid.UUID] = Field(default_factory=list)
+
+
+class OutboxPublishBatchResponse(BaseModel):
+    """Non-PHI summary of transactional outbox relay execution."""
+
+    organization_id: uuid.UUID
+    published_job_ids: list[uuid.UUID] = Field(default_factory=list)
+    retry_scheduled_job_ids: list[uuid.UUID] = Field(default_factory=list)
+    failed_job_ids: list[uuid.UUID] = Field(default_factory=list)

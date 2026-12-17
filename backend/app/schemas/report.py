@@ -17,6 +17,7 @@ class GenerateLongitudinalReportRequest(BaseModel):
     start_date: date | None = None
     end_date: date | None = None
     purpose: str = Field(default="clinical_review", min_length=1, max_length=64)
+    include_ai_summary_id: uuid.UUID | None = None
 
     @model_validator(mode="after")
     def validate_fields(self) -> "GenerateLongitudinalReportRequest":
@@ -58,6 +59,28 @@ class GeneratedReportResponse(BaseModel):
     sha256_checksum: str
     generated_at: datetime
     created_at: datetime
+    retention_expires_at: datetime | None = None
+    purged_at: datetime | None = None
+    legal_hold: bool = False
+    legal_hold_reason: str | None = None
+    storage_purge_status: str = "active"
+
+
+class GeneratedReportLegalHoldRequest(BaseModel):
+    """Platform-admin request to enable or release legal hold on a generated report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    legal_hold: bool
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class GeneratedReportLegalHoldResponse(BaseModel):
+    """Sanitized response reflecting generated report legal-hold state."""
+
+    id: uuid.UUID
+    legal_hold: bool
+    legal_hold_reason: str | None = None
 
 
 class GeneratedReportListResponse(BaseModel):

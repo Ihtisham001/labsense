@@ -6,6 +6,7 @@ from typing import Any
 
 import pymupdf
 
+from app.schemas.ai_summary import AiSummaryResponse
 from app.schemas.analytics import (
     BiomarkerMeasurementPointResponse,
     PatientAnalyticsOverviewResponse,
@@ -349,6 +350,7 @@ def render_longitudinal_report_pdf(
     end_date: date | None,
     category_slug: str | None,
     overview: PatientAnalyticsOverviewResponse,
+    ai_summary: AiSummaryResponse | None = None,
 ) -> bytes:
     """Build a professionally formatted, sandbox-safe longitudinal laboratory PDF report."""
     canvas = _ReportPdfCanvas(
@@ -619,6 +621,64 @@ def render_longitudinal_report_pdf(
             col_widths=[70.0, 96.0, 92.0, 129.0, 128.0],
             rows=flag_rows,
             section_label="Mathematical Indicators",
+        )
+
+    # Optional Section 6: AI-Assisted Educational & Analytical Summary (Non-Diagnostic)
+    if ai_summary is not None:
+        canvas.draw_section_heading("6. AI-Assisted Educational Summary (Non-Diagnostic)")
+        canvas.draw_callout_box(
+            "AI Summary Provenance & Separation Notice",
+            (
+                f"Summary ID: {ai_summary.summary_identifier} | Provider: "
+                f"{ai_summary.provider_name} ({ai_summary.model_name}). "
+                f"{ai_summary.non_diagnostic_disclaimer}"
+            ),
+            bg_color=COLOR_WARN_BG,
+            border_color=COLOR_WARN_BORDER,
+            title_color=(0.55, 0.28, 0.02),
+        )
+        ai_rows: list[list[str]] = [
+            [
+                "Overall Summary",
+                ai_summary.summary.overall_summary.evidence_category,
+                ai_summary.summary.overall_summary.statement,
+                ", ".join(
+                    str(rid)[:8]
+                    for rid in ai_summary.summary.overall_summary.source_result_ids[:6]
+                )
+                or "-",
+            ]
+        ]
+        for group_label, items in (
+            ("Verified Finding", ai_summary.summary.important_measurements),
+            ("Outside Interval", ai_summary.summary.outside_reference_measurements),
+            ("Historical Change", ai_summary.summary.historical_changes),
+            ("Pattern Flag", ai_summary.summary.mathematical_pattern_flags),
+            ("Missing / Uncertain", ai_summary.summary.missing_data_and_limitations),
+        ):
+            for item in items:
+                ai_rows.append(
+                    [
+                        f"{group_label}: {item.title}",
+                        item.evidence_category,
+                        item.statement,
+                        ", ".join(str(rid)[:8] for rid in item.source_result_ids[:4]) or "-",
+                    ]
+                )
+        for edu in ai_summary.summary.educational_explanations:
+            ai_rows.append(
+                [
+                    f"Education: {edu.test_name}",
+                    edu.evidence_category,
+                    edu.explanation,
+                    ", ".join(str(rid)[:8] for rid in edu.related_result_ids[:4]) or "-",
+                ]
+            )
+        canvas.draw_table(
+            headers=["Section / Topic", "Category", "Grounded Narrative", "Source Result Refs"],
+            col_widths=[115.0, 88.0, 224.0, 88.0],
+            rows=ai_rows,
+            section_label="AI Educational Summary",
         )
 
     return canvas.finalize_bytes()

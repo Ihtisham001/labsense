@@ -25,16 +25,24 @@ from app.schemas.ocr import (
     DocumentProcessingRequest,
     ExtractedCandidateResponse,
     ExtractedResultsListResponse,
+    OcrOperationsSummaryResponse,
+    OutboxPublishBatchResponse,
+    StalledJobsRecoveryRequest,
+    StalledJobsRecoveryResponse,
 )
 from app.services.document_service import DEFAULT_DOCUMENT_PURPOSE
 from app.services.ocr_service import (
     approve_extracted_candidate,
     edit_extracted_candidate,
     get_document_processing_status,
+    get_ocr_operations_summary,
     list_extracted_results,
+    recover_stalled_ocr_jobs,
     reject_extracted_candidate,
     request_document_processing,
+    retry_failed_ocr_job,
     review_candidate_mapping,
+    trigger_outbox_publish_for_organization,
 )
 
 router = APIRouter(tags=["OCR Laboratory Extraction"])
@@ -224,4 +232,103 @@ def reject_extracted_candidate_endpoint(
         organization_id_header=organization_id_header,
         purpose=purpose.strip().lower() or DEFAULT_DOCUMENT_PURPOSE,
         ip_address_hash=ip_address_hash,
+    )
+
+
+@router.get(
+    "/ocr/operations",
+    response_model=OcrOperationsSummaryResponse,
+    summary="Inspect non-PHI Celery/Redis queue health and organization OCR job telemetry",
+)
+def get_ocr_operations_endpoint(
+    organization_id: uuid.UUID | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
+    db: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_app_settings),
+    ip_hash: str = Depends(get_request_ip_hash),
+) -> OcrOperationsSummaryResponse:
+    """Return non-PHI operational telemetry for Celery workers and org-scoped OCR jobs."""
+    return get_ocr_operations_summary(
+        db,
+        settings=settings,
+        current_user=current_user,
+        organization_id=organization_id or organization_id_header,
+        ip_address_hash=ip_hash,
+    )
+
+
+@router.post(
+    "/ocr/jobs/{job_id}/retry",
+    response_model=DocumentProcessingJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Manually retry a failed OCR processing job while preserving historical records",
+)
+def retry_ocr_job_endpoint(
+    job_id: uuid.UUID,
+    purpose: str = Query(default=DEFAULT_DOCUMENT_PURPOSE),
+    current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
+    db: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_app_settings),
+    ip_hash: str = Depends(get_request_ip_hash),
+) -> DocumentProcessingJobResponse:
+    """Create and dispatch a fresh OCR job from a failed historical job."""
+    return retry_failed_ocr_job(
+        db,
+        settings=settings,
+        current_user=current_user,
+        job_id=job_id,
+        organization_id_header=organization_id_header,
+        purpose=purpose.strip().lower() or DEFAULT_DOCUMENT_PURPOSE,
+        ip_address_hash=ip_hash,
+    )
+
+
+@router.post(
+    "/ocr/jobs/recover-stalled",
+    response_model=StalledJobsRecoveryResponse,
+    summary="Mark stalled active OCR jobs as failed and optionally re-queue eligible documents",
+)
+def recover_stalled_ocr_jobs_endpoint(
+    payload: StalledJobsRecoveryRequest | None = Body(default=None),
+    organization_id: uuid.UUID | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
+    db: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_app_settings),
+    ip_hash: str = Depends(get_request_ip_hash),
+) -> StalledJobsRecoveryResponse:
+    """Safely recover stalled queued/running OCR jobs inside the caller's organization."""
+    return recover_stalled_ocr_jobs(
+        db,
+        settings=settings,
+        current_user=current_user,
+        organization_id=organization_id or organization_id_header,
+        stalled_after_seconds=payload.stalled_after_seconds if payload else None,
+        requeue=payload.requeue if payload else False,
+        ip_address_hash=ip_hash,
+    )
+
+
+@router.post(
+    "/ocr/outbox/publish",
+    response_model=OutboxPublishBatchResponse,
+    summary="Relay due PostgreSQL transactional outbox OCR dispatch events",
+)
+def publish_ocr_outbox_endpoint(
+    organization_id: uuid.UUID | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
+    db: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_app_settings),
+    ip_hash: str = Depends(get_request_ip_hash),
+) -> OutboxPublishBatchResponse:
+    """Publish due organization-scoped outbox events safely using FOR UPDATE SKIP LOCKED."""
+    return trigger_outbox_publish_for_organization(
+        db,
+        settings=settings,
+        current_user=current_user,
+        organization_id=organization_id or organization_id_header,
+        ip_address_hash=ip_hash,
     )

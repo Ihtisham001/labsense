@@ -34,6 +34,16 @@ class ProcessingJobStatus(enum.StrEnum):
     FAILED = "failed"
 
 
+class OutboxEventStatus(enum.StrEnum):
+    """Durable dispatch lifecycle for PostgreSQL transactional outbox events."""
+
+    PENDING = "pending"
+    RETRY_PENDING = "retry_pending"
+    PUBLISHED = "published"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
 class CandidateReviewStatus(enum.StrEnum):
     """Human verification status separating OCR candidates from confirmed results."""
 
@@ -49,6 +59,12 @@ class DocumentProcessingJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "document_processing_jobs"
     __table_args__ = (
         Index("ix_doc_proc_jobs_doc_created", "document_id", "created_at"),
+        Index(
+            "ix_doc_proc_jobs_org_status_created",
+            "organization_id",
+            "status",
+            "created_at",
+        ),
         Index(
             "uq_doc_proc_jobs_active_document",
             "document_id",
@@ -115,9 +131,32 @@ class DocumentProcessingJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_retries: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3, server_default="3"
+    )
+    celery_task_id: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, index=True
+    )
+    dispatcher_backend: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    queue_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    worker_hostname: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    execution_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    processing_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     candidates = relationship(
         "ExtractedLabCandidate",
+        back_populates="processing_job",
+        cascade="all, delete-orphan",
+    )
+    outbox_events = relationship(
+        "OcrDispatchOutboxEvent",
         back_populates="processing_job",
         cascade="all, delete-orphan",
     )
@@ -239,3 +278,79 @@ class ExtractedLabCandidate(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
     processing_job = relationship("DocumentProcessingJob", back_populates="candidates")
+
+
+class OcrDispatchOutboxEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Transactional outbox record storing durable non-PHI OCR broker dispatch intent."""
+
+    __tablename__ = "ocr_dispatch_outbox_events"
+    __table_args__ = (
+        Index(
+            "ix_ocr_outbox_pending_schedule",
+            "status",
+            "next_attempt_at",
+            "created_at",
+        ),
+        Index(
+            "uq_ocr_outbox_active_job",
+            "job_id",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'retry_pending')"),
+            sqlite_where=text("status IN ('pending', 'retry_pending')"),
+        ),
+    )
+
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("document_processing_jobs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    event_type: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="ocr.dispatch_requested",
+        server_default="ocr.dispatch_requested",
+    )
+    destination_queue: Mapped[str] = mapped_column(String(64), nullable=False)
+    celery_task_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    payload_json: Mapped[dict[str, object]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+    )
+    status: Mapped[OutboxEventStatus] = mapped_column(
+        Enum(
+            OutboxEventStatus,
+            name="ocr_outbox_event_status",
+            native_enum=False,
+            values_callable=lambda enum_cls: [item.value for item in enum_cls],
+        ),
+        index=True,
+        nullable=False,
+        default=OutboxEventStatus.PENDING,
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5, server_default="5"
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_safe: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    processing_job = relationship("DocumentProcessingJob", back_populates="outbox_events")

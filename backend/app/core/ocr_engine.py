@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import math
 import time
 from dataclasses import dataclass
 from decimal import Decimal
@@ -240,6 +241,8 @@ def _extract_pdf_document(
         pages: list[PageTextResult] = []
         used_embedded = False
         used_ocr = False
+        total_chars = 0
+        max_total_chars = 2_000_000
         scale = settings.ocr_render_dpi / 72.0
         matrix = fitz.Matrix(scale, scale)
 
@@ -253,9 +256,15 @@ def _extract_pdf_document(
 
             page = pdf.load_page(idx)
             embedded_text = (page.get_text("text") or "").strip()
+            if (total_chars + len(embedded_text)) > max_total_chars:
+                raise OcrExtractionError(
+                    "ocr_text_limit_exceeded",
+                    "Extracted PDF text exceeds maximum allowed cumulative character limit.",
+                )
 
             if len(embedded_text) >= settings.ocr_min_embedded_text_chars:
                 used_embedded = True
+                total_chars += len(embedded_text)
                 pages.append(
                     PageTextResult(
                         page_number=idx + 1,
@@ -265,6 +274,21 @@ def _extract_pdf_document(
                     )
                 )
                 continue
+
+            # Pre-check expected rasterized page dimensions BEFORE MuPDF allocates pixmap buffer
+            rect = page.rect
+            est_w = int(math.ceil(abs(rect.width) * scale))
+            est_h = int(math.ceil(abs(rect.height) * scale))
+            if (
+                est_w <= 0
+                or est_h <= 0
+                or max(est_w, est_h) > settings.ocr_max_image_dimension
+                or (est_w * est_h) > settings.ocr_max_image_pixels
+            ):
+                raise OcrExtractionError(
+                    "image_dimensions_exceeded",
+                    "Rendered PDF page dimensions exceed configured OCR pixel limits.",
+                )
 
             # Scanned or low-text page: render raster pixmap and execute local Tesseract OCR.
             pixmap = page.get_pixmap(matrix=matrix, alpha=False)

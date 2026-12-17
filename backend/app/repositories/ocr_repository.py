@@ -1,6 +1,7 @@
 """Tenant-scoped repository for OCR processing jobs, extracted candidates, and lab results."""
 
 import uuid
+from datetime import datetime
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -11,6 +12,8 @@ from app.models.ocr import (
     CandidateReviewStatus,
     DocumentProcessingJob,
     ExtractedLabCandidate,
+    OcrDispatchOutboxEvent,
+    OutboxEventStatus,
     ProcessingJobStatus,
 )
 from app.repositories.base import BaseRepository
@@ -22,11 +25,14 @@ class OcrProcessingRepository(BaseRepository[DocumentProcessingJob]):
     def __init__(self, session: Session) -> None:
         super().__init__(session, DocumentProcessingJob)
 
-    def get_job_by_id(self, job_id: uuid.UUID) -> DocumentProcessingJob | None:
-        """Fetch an OCR processing job by ID."""
-        return self.session.scalar(
-            select(DocumentProcessingJob).where(DocumentProcessingJob.id == job_id)
-        )
+    def get_job_by_id(
+        self, job_id: uuid.UUID, *, for_update: bool = False
+    ) -> DocumentProcessingJob | None:
+        """Fetch an OCR processing job by ID, optionally acquiring a row-level lock."""
+        stmt = select(DocumentProcessingJob).where(DocumentProcessingJob.id == job_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return self.session.scalar(stmt)
 
     def get_active_job_for_document(self, document_id: uuid.UUID) -> DocumentProcessingJob | None:
         """Return currently queued or running job for a document, if any."""
@@ -131,7 +137,7 @@ class OcrProcessingRepository(BaseRepository[DocumentProcessingJob]):
         """Fetch an extracted lab candidate, locking row on approval/mutation when supported."""
         stmt = select(ExtractedLabCandidate).where(ExtractedLabCandidate.id == candidate_id)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self.session.scalar(stmt)
 
     def find_confirmed_result_by_candidate(self, candidate_id: uuid.UUID) -> TestResult | None:
@@ -211,3 +217,218 @@ class OcrProcessingRepository(BaseRepository[DocumentProcessingJob]):
             stmt = stmt.where(LaboratoryReport.organization_id == organization_id)
         stmt = stmt.order_by(TestResult.created_at.asc())
         return list(self.session.scalars(stmt).all())
+
+    def get_job_for_organization(
+        self, job_id: uuid.UUID, organization_id: uuid.UUID
+    ) -> DocumentProcessingJob | None:
+        """Fetch an OCR processing job scoped strictly to an organization."""
+        stmt = select(DocumentProcessingJob).where(
+            DocumentProcessingJob.id == job_id,
+            DocumentProcessingJob.organization_id == organization_id,
+        )
+        return self.session.scalar(stmt)
+
+    def list_active_jobs_for_organization(
+        self, organization_id: uuid.UUID, *, limit: int = 50
+    ) -> list[DocumentProcessingJob]:
+        """Return queued or running jobs scoped to an organization."""
+        stmt = (
+            select(DocumentProcessingJob)
+            .where(
+                DocumentProcessingJob.organization_id == organization_id,
+                DocumentProcessingJob.status.in_(
+                    [ProcessingJobStatus.QUEUED, ProcessingJobStatus.RUNNING]
+                ),
+            )
+            .order_by(DocumentProcessingJob.created_at.desc())
+            .limit(limit)
+        )
+        return list(self.session.scalars(stmt).all())
+
+    def list_recent_failed_jobs_for_organization(
+        self, organization_id: uuid.UUID, *, limit: int = 20
+    ) -> list[DocumentProcessingJob]:
+        """Return recent failed OCR jobs scoped to an organization."""
+        stmt = (
+            select(DocumentProcessingJob)
+            .where(
+                DocumentProcessingJob.organization_id == organization_id,
+                DocumentProcessingJob.status == ProcessingJobStatus.FAILED,
+            )
+            .order_by(
+                DocumentProcessingJob.completed_at.desc(),
+                DocumentProcessingJob.created_at.desc(),
+            )
+            .limit(limit)
+        )
+        return list(self.session.scalars(stmt).all())
+
+    def list_stalled_jobs_for_organization(
+        self,
+        organization_id: uuid.UUID,
+        *,
+        stalled_cutoff: datetime,
+        skip_locked: bool = False,
+    ) -> list[DocumentProcessingJob]:
+        """Return active jobs past retry/lease/start deadlines using optional SKIP LOCKED."""
+        stmt = (
+            select(DocumentProcessingJob)
+            .where(
+                DocumentProcessingJob.organization_id == organization_id,
+                DocumentProcessingJob.status.in_(
+                    [ProcessingJobStatus.QUEUED, ProcessingJobStatus.RUNNING]
+                ),
+                func.coalesce(
+                    DocumentProcessingJob.next_retry_at,
+                    DocumentProcessingJob.execution_lease_expires_at,
+                    DocumentProcessingJob.started_at,
+                    DocumentProcessingJob.created_at,
+                )
+                < stalled_cutoff,
+            )
+            .order_by(DocumentProcessingJob.created_at.asc())
+        )
+        if skip_locked:
+            stmt = stmt.with_for_update(skip_locked=True).execution_options(
+                populate_existing=True
+            )
+        return list(self.session.scalars(stmt).all())
+
+    def claim_pending_outbox_events(
+        self,
+        *,
+        now: datetime,
+        limit: int = 20,
+        organization_id: uuid.UUID | None = None,
+        target_outbox_id: uuid.UUID | None = None,
+    ) -> list[OcrDispatchOutboxEvent]:
+        """Select due pending/retry outbox events using PostgreSQL FOR UPDATE SKIP LOCKED."""
+        stmt = select(OcrDispatchOutboxEvent).where(
+            OcrDispatchOutboxEvent.status.in_(
+                [OutboxEventStatus.PENDING, OutboxEventStatus.RETRY_PENDING]
+            ),
+            OcrDispatchOutboxEvent.next_attempt_at.is_(None)
+            | (OcrDispatchOutboxEvent.next_attempt_at <= now),
+        )
+        if organization_id is not None:
+            stmt = stmt.where(OcrDispatchOutboxEvent.organization_id == organization_id)
+        if target_outbox_id is not None:
+            stmt = stmt.where(OcrDispatchOutboxEvent.id == target_outbox_id)
+        stmt = (
+            stmt.order_by(OcrDispatchOutboxEvent.created_at.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        return list(self.session.scalars(stmt).all())
+
+    def list_active_outbox_for_job(
+        self, job_id: uuid.UUID, *, for_update: bool = False
+    ) -> list[OcrDispatchOutboxEvent]:
+        """Return pending or retry-scheduled outbox events linked to a processing job."""
+        stmt = select(OcrDispatchOutboxEvent).where(
+            OcrDispatchOutboxEvent.job_id == job_id,
+            OcrDispatchOutboxEvent.status.in_(
+                [OutboxEventStatus.PENDING, OutboxEventStatus.RETRY_PENDING]
+            ),
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return list(self.session.scalars(stmt).all())
+
+    def get_latest_outbox_for_job(self, job_id: uuid.UUID) -> OcrDispatchOutboxEvent | None:
+        """Fetch most recent transactional outbox event for an OCR job."""
+        stmt = (
+            select(OcrDispatchOutboxEvent)
+            .where(OcrDispatchOutboxEvent.job_id == job_id)
+            .order_by(OcrDispatchOutboxEvent.created_at.desc())
+        )
+        return self.session.scalar(stmt)
+
+    def summarize_organization_outbox(self, organization_id: uuid.UUID) -> dict[str, int]:
+        """Count outbox events by lifecycle state for an organization (zero PHI)."""
+        rows = self.session.execute(
+            select(
+                OcrDispatchOutboxEvent.status,
+                func.count(OcrDispatchOutboxEvent.id),
+            )
+            .where(OcrDispatchOutboxEvent.organization_id == organization_id)
+            .group_by(OcrDispatchOutboxEvent.status)
+        ).all()
+        counts: dict[OutboxEventStatus, int] = {
+            status_val: 0 for status_val in OutboxEventStatus
+        }
+        for outbox_status, count_val in rows:
+            counts[outbox_status] = int(count_val or 0)
+        return {
+            "outbox_pending_count": counts[OutboxEventStatus.PENDING],
+            "outbox_retry_pending_count": counts[OutboxEventStatus.RETRY_PENDING],
+            "outbox_failed_count": counts[OutboxEventStatus.FAILED],
+        }
+
+    def summarize_organization_jobs(
+        self, organization_id: uuid.UUID, *, stalled_cutoff: datetime
+    ) -> dict[str, int | None]:
+        """Aggregate non-PHI operational counters and average duration for an organization."""
+        rows = self.session.execute(
+            select(
+                DocumentProcessingJob.status,
+                func.count(DocumentProcessingJob.id),
+            )
+            .where(DocumentProcessingJob.organization_id == organization_id)
+            .group_by(DocumentProcessingJob.status)
+        ).all()
+        counts: dict[ProcessingJobStatus, int] = {
+            status_val: 0 for status_val in ProcessingJobStatus
+        }
+        for job_status, count_val in rows:
+            counts[job_status] = int(count_val or 0)
+
+        stalled_count = int(
+            self.session.scalar(
+                select(func.count(DocumentProcessingJob.id)).where(
+                    DocumentProcessingJob.organization_id == organization_id,
+                    DocumentProcessingJob.status.in_(
+                        [ProcessingJobStatus.QUEUED, ProcessingJobStatus.RUNNING]
+                    ),
+                    func.coalesce(
+                        DocumentProcessingJob.next_retry_at,
+                        DocumentProcessingJob.execution_lease_expires_at,
+                        DocumentProcessingJob.started_at,
+                        DocumentProcessingJob.created_at,
+                    )
+                    < stalled_cutoff,
+                )
+            )
+            or 0
+        )
+
+        total_retries = int(
+            self.session.scalar(
+                select(func.coalesce(func.sum(DocumentProcessingJob.retry_count), 0)).where(
+                    DocumentProcessingJob.organization_id == organization_id
+                )
+            )
+            or 0
+        )
+
+        avg_duration_raw = self.session.scalar(
+            select(func.avg(DocumentProcessingJob.processing_duration_ms)).where(
+                DocumentProcessingJob.organization_id == organization_id,
+                DocumentProcessingJob.status == ProcessingJobStatus.COMPLETED,
+                DocumentProcessingJob.processing_duration_ms.is_not(None),
+            )
+        )
+        avg_duration_ms = (
+            int(round(float(avg_duration_raw))) if avg_duration_raw is not None else None
+        )
+
+        return {
+            "queued_count": counts[ProcessingJobStatus.QUEUED],
+            "running_count": counts[ProcessingJobStatus.RUNNING],
+            "completed_count": counts[ProcessingJobStatus.COMPLETED],
+            "failed_count": counts[ProcessingJobStatus.FAILED],
+            "stalled_count": stalled_count,
+            "total_retries": total_retries,
+            "average_duration_ms": avg_duration_ms,
+        }
