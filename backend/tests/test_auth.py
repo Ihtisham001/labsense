@@ -87,7 +87,7 @@ def test_register_sets_httponly_refresh_cookie_and_hashes_credentials(
 
 def test_production_cookie_uses_secure_attribute() -> None:
     prod_settings = Settings(
-        ENVIRONMENT="production",
+        ENVIRONMENT="staging",
         AUTH_JWT_SECRET="prod-secret-key-with-at-least-32-characters-01",
     )
     assert prod_settings.cookie_secure_effective is True

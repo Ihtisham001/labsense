@@ -3,7 +3,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, String
+from sqlalchemy import BigInteger, Boolean, DateTime, Enum, Integer, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -31,8 +31,28 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default=UserRole.PATIENT,
     )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    email_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    email_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    password_changed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    mfa_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    mfa_secret_encrypted: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    mfa_pending_secret_encrypted: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    mfa_pending_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    mfa_pending_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    mfa_enrolled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    mfa_last_verified_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     patient_profile = relationship("Patient", back_populates="user", uselist=False)
     organization_memberships = relationship(
@@ -47,6 +67,21 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     refresh_tokens = relationship(
         "RefreshToken",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    mfa_recovery_codes = relationship(
+        "MfaRecoveryCode",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    mfa_challenges = relationship(
+        "MfaChallenge",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    security_tokens = relationship(
+        "AccountSecurityToken",
         back_populates="user",
         cascade="all, delete-orphan",
     )

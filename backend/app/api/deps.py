@@ -2,7 +2,7 @@
 
 import uuid
 from collections.abc import Callable, Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import Depends, Header, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -65,6 +65,11 @@ def get_current_user(
         or auth_session.user_id != user_id
         or auth_session.revoked_at is not None
         or _ensure_utc(auth_session.expires_at) <= now
+        or (
+            _ensure_utc(auth_session.created_at)
+            + timedelta(days=settings.auth_session_absolute_max_days)
+        )
+        <= now
     ):
         raise AppError(
             "Authentication session has been revoked or expired.",
@@ -81,7 +86,40 @@ def get_current_user(
             error_code="inactive_or_missing_user",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if settings.auth_require_verified_email and not user.email_verified:
+        raise AppError(
+            "Email address verification is required.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code="email_verification_required",
+        )
     return user
+
+
+def get_optional_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_app_settings),
+) -> User | None:
+    """Return authenticated user if Bearer header exists, else None (for HMAC webhooks)."""
+    if credentials is None:
+        return None
+    return get_current_user(credentials=credentials, db=db, settings=settings)
+
+
+def get_current_session_id(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    settings: Settings = Depends(get_app_settings),
+) -> uuid.UUID:
+    """Extract verified active session ID (`sid`) from the Bearer access token."""
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise AppError(
+            "Authentication credentials were not provided.",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            error_code="missing_credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    payload = decode_access_token(credentials.credentials, settings)
+    return uuid.UUID(str(payload["sid"]))
 
 
 def require_roles(*allowed_roles: UserRole) -> Callable[[User], User]:

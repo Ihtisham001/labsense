@@ -90,6 +90,28 @@ def create_patient_invitation(
         ip_address_hash=ip_address_hash,
     )
 
+    if (
+        request.delivery_channel == InvitationChannel.SMS
+        and not settings.effective_invitation_allow_sms_channel
+    ):
+        AuditRepository(db).record(
+            actor_user_id=current_user.id,
+            organization_id=ctx.organization.id,
+            actor_role=ctx.membership.role.value,
+            action="authz.invitation_create_denied",
+            resource_type="patient_invitation",
+            outcome="denied",
+            ip_address_hash=ip_address_hash,
+            metadata_json={"reason": "sms_invitations_disabled"},
+        )
+        db.commit()
+        raise AppError(
+            "SMS invitations are disabled without a verified SMS channel; "
+            "use a verified email invitation.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code="sms_invitations_disabled",
+        )
+
     if request.external_patient_reference:
         existing_ref = PatientRepository(db).get_by_external_reference(
             ctx.organization.id, request.external_patient_reference
@@ -349,17 +371,31 @@ def accept_patient_invitation(
 
     # Verify the authenticated patient's verified contact matches the invited recipient.
     contact_matches = False
+    denial_reason = "recipient_identity_mismatch"
     if invitation.delivery_channel == InvitationChannel.EMAIL:
+        email_ok = not settings.auth_require_verified_email or bool(current_user.email_verified)
+        if not email_ok:
+            denial_reason = "unverified_email_address"
         contact_matches = (
-            invitation.invited_email is not None
+            email_ok
+            and invitation.invited_email is not None
             and current_user.email.strip().lower() == invitation.invited_email
         )
     elif invitation.delivery_channel == InvitationChannel.SMS:
-        contact_matches = (
-            invitation.invited_phone is not None
-            and patient.phone_number is not None
-            and patient.phone_number.strip() == invitation.invited_phone
-        )
+        if not settings.effective_invitation_allow_sms_channel:
+            denial_reason = "sms_invitations_disabled"
+            contact_matches = False
+        elif settings.effective_invitation_require_verified_phone and not bool(
+            patient.phone_verified
+        ):
+            denial_reason = "unverified_phone_number"
+            contact_matches = False
+        else:
+            contact_matches = (
+                invitation.invited_phone is not None
+                and patient.phone_number is not None
+                and patient.phone_number.strip() == invitation.invited_phone
+            )
 
     if not contact_matches:
         audit_repo.record(
@@ -371,11 +407,11 @@ def accept_patient_invitation(
             resource_id=str(invitation.id),
             outcome="denied",
             ip_address_hash=ip_address_hash,
-            metadata_json={"reason": "recipient_identity_mismatch"},
+            metadata_json={"reason": denial_reason},
         )
         db.commit()
         raise AppError(
-            "Authenticated patient contact does not match the invited recipient.",
+            "Authenticated patient verified contact does not satisfy invitation requirements.",
             status_code=status.HTTP_403_FORBIDDEN,
             error_code="invitation_recipient_mismatch",
         )
@@ -451,7 +487,7 @@ def revoke_patient_invitation(
     )
     audit_repo = AuditRepository(db)
     invitation = InvitationRepository(db).get_by_id_for_organization(
-        invitation_id, ctx.organization.id
+        invitation_id, ctx.organization.id, for_update=True
     )
     if invitation is None:
         audit_repo.record(

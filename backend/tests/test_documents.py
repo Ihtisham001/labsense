@@ -626,16 +626,16 @@ def test_soft_delete_archival_preserves_audit_trail_and_storage_guards(
         )
     assert exc_info.value.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
 
-    prod_settings = Settings(
-        environment="production",
+    staging_settings = Settings(
+        environment="staging",
         auth_jwt_secret="x" * 40,
         cors_origins=["https://app.labsense.example"],
     )
-    assert prod_settings.effective_document_storage_backend == "s3_unconfigured"
+    assert staging_settings.effective_document_storage_backend == "s3_unconfigured"
 
     with pytest.raises(ValueError, match="Ephemeral /tmp document storage"):
         Settings(
-            environment="production",
+            environment="staging",
             auth_jwt_secret="x" * 40,
             cors_origins=["https://app.labsense.example"],
             document_storage_backend="local_filesystem",

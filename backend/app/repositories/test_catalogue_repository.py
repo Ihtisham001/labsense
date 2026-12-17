@@ -10,6 +10,7 @@ from app.models.test_catalogue import (
     LabReferenceInterval,
     LabUnit,
     TestParameterAlias,
+    TestParameterOrgOverride,
     UnitConversionRule,
 )
 
@@ -20,14 +21,37 @@ class TestCatalogueRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def list_categories(self) -> list[tuple[str | None, str, int]]:
+    @staticmethod
+    def _param_scope_filter(organization_id: uuid.UUID | None):
+        if organization_id is None:
+            return TestParameter.organization_id.is_(None)
+        return or_(
+            TestParameter.organization_id.is_(None),
+            TestParameter.organization_id == organization_id,
+        )
+
+    @staticmethod
+    def _alias_scope_filter(organization_id: uuid.UUID | None):
+        if organization_id is None:
+            return TestParameterAlias.organization_id.is_(None)
+        return or_(
+            TestParameterAlias.organization_id.is_(None),
+            TestParameterAlias.organization_id == organization_id,
+        )
+
+    def list_categories(
+        self, *, organization_id: uuid.UUID | None = None
+    ) -> list[tuple[str | None, str, int]]:
         stmt = (
             select(
                 TestParameter.category_slug,
                 TestParameter.category,
                 func.count(TestParameter.id),
             )
-            .where(TestParameter.is_active.is_(True))
+            .where(
+                TestParameter.is_active.is_(True),
+                self._param_scope_filter(organization_id),
+            )
             .group_by(TestParameter.category_slug, TestParameter.category)
             .order_by(TestParameter.category.asc())
         )
@@ -42,10 +66,14 @@ class TestCatalogueRepository:
         q: str | None = None,
         normalized_q: str | None = None,
         category_slug: str | None = None,
+        organization_id: uuid.UUID | None = None,
         offset: int = 0,
         limit: int = 50,
     ) -> tuple[list[TestParameter], int]:
-        stmt = select(TestParameter).where(TestParameter.is_active.is_(True))
+        stmt = select(TestParameter).where(
+            TestParameter.is_active.is_(True),
+            self._param_scope_filter(organization_id),
+        )
         if category_slug:
             cleaned_cat = category_slug.strip().lower()
             stmt = stmt.where(
@@ -59,10 +87,11 @@ class TestCatalogueRepository:
             like_pattern = f"%{q.strip().lower()}%"
             norm_pattern = f"%{normalized_q}%" if normalized_q else like_pattern
             alias_param_ids = select(TestParameterAlias.parameter_id).where(
+                self._alias_scope_filter(organization_id),
                 or_(
                     func.lower(TestParameterAlias.alias_name).like(like_pattern),
                     func.lower(TestParameterAlias.normalized_alias).like(norm_pattern),
-                )
+                ),
             )
             stmt = stmt.where(
                 or_(
@@ -83,24 +112,40 @@ class TestCatalogueRepository:
         items = list(self.session.scalars(paged).all())
         return items, total
 
-    def get_parameter_by_id(self, parameter_id: uuid.UUID) -> TestParameter | None:
-        return self.session.scalar(select(TestParameter).where(TestParameter.id == parameter_id))
+    def get_parameter_by_id(
+        self, parameter_id: uuid.UUID, *, for_update: bool = False
+    ) -> TestParameter | None:
+        stmt = select(TestParameter).where(TestParameter.id == parameter_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return self.session.scalar(stmt)
 
-    def get_parameter_by_code_or_name(self, *, code: str, name: str) -> TestParameter | None:
-        return self.session.scalar(
-            select(TestParameter).where(
-                or_(
-                    func.lower(TestParameter.code) == code.strip().lower(),
-                    func.lower(TestParameter.name) == name.strip().lower(),
-                )
-            )
+    def get_parameter_by_code_or_name(
+        self,
+        *,
+        code: str,
+        name: str,
+        organization_id: uuid.UUID | None = None,
+    ) -> TestParameter | None:
+        stmt = select(TestParameter).where(
+            self._param_scope_filter(organization_id),
+            or_(
+                func.lower(TestParameter.code) == code.strip().lower(),
+                func.lower(TestParameter.name) == name.strip().lower(),
+            ),
         )
+        return self.session.scalar(stmt)
 
     def find_exact_parameter_by_label(
-        self, *, raw_label: str, normalized_label: str
+        self,
+        *,
+        raw_label: str,
+        normalized_label: str,
+        organization_id: uuid.UUID | None = None,
     ) -> list[TestParameter]:
         stmt = select(TestParameter).where(
             TestParameter.is_active.is_(True),
+            self._param_scope_filter(organization_id),
             or_(
                 func.lower(TestParameter.code) == raw_label.strip().lower(),
                 func.lower(TestParameter.name) == raw_label.strip().lower(),
@@ -109,22 +154,55 @@ class TestCatalogueRepository:
         )
         return list(self.session.scalars(stmt).all())
 
-    def list_aliases_for_parameter(self, parameter_id: uuid.UUID) -> list[TestParameterAlias]:
+    def list_aliases_for_parameter(
+        self,
+        parameter_id: uuid.UUID,
+        *,
+        organization_id: uuid.UUID | None = None,
+    ) -> list[TestParameterAlias]:
         stmt = (
             select(TestParameterAlias)
-            .where(TestParameterAlias.parameter_id == parameter_id)
+            .where(
+                TestParameterAlias.parameter_id == parameter_id,
+                self._alias_scope_filter(organization_id),
+            )
             .order_by(TestParameterAlias.match_priority.asc(), TestParameterAlias.alias_name.asc())
         )
         return list(self.session.scalars(stmt).all())
 
+    def find_alias_in_scope(
+        self,
+        *,
+        parameter_id: uuid.UUID,
+        normalized_alias: str,
+        organization_id: uuid.UUID | None,
+    ) -> TestParameterAlias | None:
+        org_pred = (
+            TestParameterAlias.organization_id.is_(None)
+            if organization_id is None
+            else TestParameterAlias.organization_id == organization_id
+        )
+        return self.session.scalar(
+            select(TestParameterAlias).where(
+                TestParameterAlias.parameter_id == parameter_id,
+                TestParameterAlias.normalized_alias == normalized_alias,
+                org_pred,
+            )
+        )
+
     def find_aliases_by_normalized(
-        self, normalized_alias: str
+        self,
+        normalized_alias: str,
+        *,
+        organization_id: uuid.UUID | None = None,
     ) -> list[tuple[TestParameterAlias, TestParameter]]:
         stmt = (
             select(TestParameterAlias, TestParameter)
             .join(TestParameter, TestParameterAlias.parameter_id == TestParameter.id)
             .where(
                 TestParameter.is_active.is_(True),
+                self._param_scope_filter(organization_id),
+                self._alias_scope_filter(organization_id),
                 TestParameterAlias.normalized_alias == normalized_alias,
             )
             .order_by(TestParameterAlias.match_priority.asc(), TestParameter.name.asc())
@@ -132,12 +210,21 @@ class TestCatalogueRepository:
         return list(self.session.execute(stmt).all())
 
     def search_aliases(
-        self, *, q: str | None = None, normalized_q: str | None = None, limit: int = 100
+        self,
+        *,
+        q: str | None = None,
+        normalized_q: str | None = None,
+        organization_id: uuid.UUID | None = None,
+        limit: int = 100,
     ) -> list[tuple[TestParameterAlias, TestParameter]]:
         stmt = (
             select(TestParameterAlias, TestParameter)
             .join(TestParameter, TestParameterAlias.parameter_id == TestParameter.id)
-            .where(TestParameter.is_active.is_(True))
+            .where(
+                TestParameter.is_active.is_(True),
+                self._param_scope_filter(organization_id),
+                self._alias_scope_filter(organization_id),
+            )
         )
         if q and q.strip():
             like_pattern = f"%{q.strip().lower()}%"
@@ -155,9 +242,43 @@ class TestCatalogueRepository:
         ).limit(limit)
         return list(self.session.execute(stmt).all())
 
-    def list_active_parameters(self) -> list[TestParameter]:
-        stmt = select(TestParameter).where(TestParameter.is_active.is_(True))
+    def list_active_parameters(
+        self, *, organization_id: uuid.UUID | None = None
+    ) -> list[TestParameter]:
+        stmt = select(TestParameter).where(
+            TestParameter.is_active.is_(True),
+            self._param_scope_filter(organization_id),
+        )
         return list(self.session.scalars(stmt).all())
+
+    def get_org_override(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        parameter_id: uuid.UUID,
+        for_update: bool = False,
+    ) -> TestParameterOrgOverride | None:
+        stmt = select(TestParameterOrgOverride).where(
+            TestParameterOrgOverride.organization_id == organization_id,
+            TestParameterOrgOverride.parameter_id == parameter_id,
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return self.session.scalar(stmt)
+
+    def list_org_overrides_for_org(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        parameter_ids: list[uuid.UUID] | None = None,
+    ) -> dict[uuid.UUID, TestParameterOrgOverride]:
+        stmt = select(TestParameterOrgOverride).where(
+            TestParameterOrgOverride.organization_id == organization_id
+        )
+        if parameter_ids:
+            stmt = stmt.where(TestParameterOrgOverride.parameter_id.in_(parameter_ids))
+        rows = self.session.scalars(stmt).all()
+        return {row.parameter_id: row for row in rows}
 
     def list_units(self) -> list[LabUnit]:
         stmt = select(LabUnit).where(LabUnit.is_active.is_(True)).order_by(LabUnit.code.asc())

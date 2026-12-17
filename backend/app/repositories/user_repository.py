@@ -13,6 +13,13 @@ class UserRepository(BaseRepository[User]):
     def __init__(self, session: Session) -> None:
         super().__init__(session, User)
 
+    def get_by_id(self, id_val: object, *, for_update: bool = False) -> User | None:
+        """Fetch a user by primary key with optional row lock for concurrency safety."""
+        stmt = select(User).where(User.id == id_val)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return self.session.scalar(stmt)
+
     def get_by_email(self, email: str) -> User | None:
         """Fetch a user by normalized email address."""
         stmt = select(User).where(User.email == email.strip().lower())

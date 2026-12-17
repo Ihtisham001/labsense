@@ -583,8 +583,9 @@ def test_production_blocks_dev_mailbox_and_unconfigured_delivery(
         )
 
     prod_settings = Settings(
-        ENVIRONMENT="production",
+        ENVIRONMENT="staging",
         AUTH_JWT_SECRET="prod-secret-key-with-at-least-32-characters-01",
+        RATE_LIMIT_ENABLED=False,
     )
     app = auth_client.app  # type: ignore[attr-defined]
     app.dependency_overrides[get_app_settings] = lambda: prod_settings

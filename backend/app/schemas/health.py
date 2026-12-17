@@ -37,3 +37,31 @@ class SystemInfoResponse(BaseModel):
     )
     synthetic_data_only: bool = True
     database: Literal["connected", "unavailable"]
+    migrations_up_to_date: bool = False
+    alembic_revision: str | None = None
+    object_storage_status: str = "unconfigured"
+    malware_scanner_active: bool = False
+    malware_scanner_status: str = "disabled_dev"
+    redis_broker_status: Literal["connected", "unavailable", "not_configured"] = "not_configured"
+    celery_workers_online: int = 0
+    celery_beat_status: str = "disabled"
+    retention_scheduler_enabled: bool = False
+
+
+class ReadinessResponse(BaseModel):
+    """Strict non-PHI dependency readiness status (returns 503 if not_ready)."""
+
+    status: Literal["ready", "not_ready"]
+    service: str
+    version: str
+    environment: str
+    database: Literal["connected", "unavailable"]
+    migrations: Literal["up_to_date", "behind_head", "uninitialized", "unavailable"]
+    alembic_revision: str | None = None
+    alembic_head: str | None = None
+    object_storage: str
+    redis_broker: Literal["connected", "unavailable", "not_required"]
+    celery_workers: str
+    celery_beat: str
+    malware_scanner: str
+    timestamp: datetime

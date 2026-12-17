@@ -24,6 +24,7 @@ class PatientProfileMeResponse(BaseModel):
     date_of_birth: date | None = None
     gender: str | None = None
     phone_number: str | None = None
+    phone_verified: bool = False
     email: EmailStr | None = None
     blood_group: str | None = None
     address: str | None = None
@@ -133,6 +134,7 @@ class AuthorizedPatientProfileResponse(BaseModel):
     date_of_birth: date | None = None
     gender: str | None = None
     phone_number: str | None = None
+    phone_verified: bool = False
     email: EmailStr | None = None
     blood_group: str | None = None
     address: str | None = None

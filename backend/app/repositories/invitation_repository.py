@@ -26,17 +26,23 @@ class InvitationRepository(BaseRepository[PatientInvitation]):
         """Fetch an invitation by its SHA-256 token hash (optionally row-locked)."""
         stmt = select(PatientInvitation).where(PatientInvitation.token_hash == token_hash)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self.session.scalar(stmt)
 
     def get_by_id_for_organization(
-        self, invitation_id: uuid.UUID, organization_id: uuid.UUID
+        self,
+        invitation_id: uuid.UUID,
+        organization_id: uuid.UUID,
+        *,
+        for_update: bool = False,
     ) -> PatientInvitation | None:
         """Fetch an invitation strictly scoped to one organization."""
         stmt = select(PatientInvitation).where(
             PatientInvitation.id == invitation_id,
             PatientInvitation.organization_id == organization_id,
         )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self.session.scalar(stmt)
 
     def list_for_organization(self, organization_id: uuid.UUID) -> list[PatientInvitation]:

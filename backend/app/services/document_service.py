@@ -5,13 +5,16 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 
 from fastapi import status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.core.file_validation import validate_medical_document_upload
 from app.core.logging import get_logger
+from app.core.malware_scan import DocumentMalwareScanner, scan_document_bytes_or_reject
 from app.core.storage import DocumentStorageBackend, get_document_storage
+from app.models.consent import ConsentStatus
 from app.models.document import (
     DocumentCategory,
     DocumentProcessingStatus,
@@ -19,10 +22,18 @@ from app.models.document import (
     DocumentType,
     MedicalDocument,
 )
-from app.models.organization import OrganizationRole
+from app.models.organization import (
+    MembershipStatus,
+    Organization,
+    OrganizationRole,
+    OrganizationStatus,
+    PatientOrganizationStatus,
+)
 from app.models.user import User, UserRole
 from app.repositories.audit_repository import AuditRepository
+from app.repositories.consent_repository import ConsentRepository
 from app.repositories.document_repository import DocumentRepository
+from app.repositories.organization_repository import OrganizationRepository
 from app.repositories.patient_repository import PatientRepository
 from app.schemas.document import (
     DocumentArchiveResponse,
@@ -156,9 +167,12 @@ def check_organization_upload_quota(
     current_user: User,
     incoming_bytes: int = 0,
     ip_address_hash: str | None = None,
+    lock_organization: bool = False,
 ) -> None:
     """Enforce per-organization document count and byte storage limits (active + archived)."""
     org_id = authorized.org_context.organization.id
+    if lock_organization:
+        db.scalar(select(Organization).where(Organization.id == org_id).with_for_update())
     doc_count, total_bytes = DocumentRepository(db).get_organization_storage_usage(org_id)
 
     if doc_count >= settings.document_org_max_count:
@@ -193,6 +207,71 @@ def check_organization_upload_quota(
         )
 
 
+def _verify_live_upload_authorization(
+    db: Session,
+    *,
+    authorized: AuthorizedPatientAccess,
+    user_id: uuid.UUID,
+    ip_address_hash: str | None = None,
+    for_update_consent: bool = False,
+) -> User:
+    """Re-verify user, org, membership, patient link, and consent without intermediate commit."""
+    now_check = datetime.now(UTC)
+    org_id = authorized.org_context.organization.id
+    patient_id = authorized.patient.id
+    consent_id = authorized.consent.id
+
+    db.expire_all()
+    fresh_user = db.get(User, user_id)
+    fresh_org = db.get(Organization, org_id)
+    fresh_membership = OrganizationRepository(db).get_membership(user_id, org_id)
+    fresh_link = PatientRepository(db).get_org_link(patient_id, org_id)
+    fresh_consent = ConsentRepository(db).get_by_id(consent_id, for_update=for_update_consent)
+
+    expired = bool(
+        fresh_consent is not None
+        and fresh_consent.expires_at is not None
+        and (
+            fresh_consent.expires_at.replace(tzinfo=UTC)
+            if fresh_consent.expires_at.tzinfo is None
+            else fresh_consent.expires_at.astimezone(UTC)
+        )
+        <= now_check
+    )
+    if (
+        fresh_user is None
+        or not fresh_user.is_active
+        or fresh_org is None
+        or fresh_org.status != OrganizationStatus.ACTIVE
+        or fresh_membership is None
+        or fresh_membership.status != MembershipStatus.ACTIVE
+        or fresh_membership.role not in CLINICAL_DOCUMENT_ORG_ROLES
+        or fresh_link is None
+        or fresh_link.status != PatientOrganizationStatus.ACTIVE
+        or fresh_consent is None
+        or fresh_consent.status != ConsentStatus.GRANTED
+        or expired
+    ):
+        db.rollback()
+        _record_document_access_denied(
+            db,
+            actor_user_id=user_id,
+            actor_role=fresh_user.role.value if fresh_user else "unknown",
+            organization_id=org_id,
+            resource_type="patient",
+            resource_id=str(patient_id),
+            operation="document.upload.complete",
+            reason="authorization_or_consent_changed_during_upload",
+            ip_address_hash=ip_address_hash,
+        )
+        raise AppError(
+            "Authorization or patient consent changed during upload completion.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code="consent_required",
+        )
+    return fresh_user
+
+
 def complete_document_upload(
     db: Session,
     *,
@@ -207,8 +286,19 @@ def complete_document_upload(
     document_date: date | None = None,
     ip_address_hash: str | None = None,
     storage_backend: DocumentStorageBackend | None = None,
+    malware_scanner: DocumentMalwareScanner | None = None,
 ) -> DocumentResponse:
     """Validate uploaded bytes, enforce org quota, store blob privately, and commit metadata."""
+    # Revalidate current user, active membership, patient link, and active consent before
+    # validation/malware scanning/storage to close TOCTOU gaps without an extra DB commit.
+    fresh_user = _verify_live_upload_authorization(
+        db,
+        authorized=authorized,
+        user_id=current_user.id,
+        ip_address_hash=ip_address_hash,
+        for_update_consent=False,
+    )
+
     if document_date is not None and document_date > (datetime.now(UTC).date() + timedelta(days=1)):
         record_rejected_document_upload(
             db,
@@ -255,13 +345,40 @@ def complete_document_upload(
         )
         raise
 
+    try:
+        scan_result = scan_document_bytes_or_reject(
+            data=file_bytes,
+            original_filename=validated.original_filename,
+            settings=settings,
+            scanner=malware_scanner,
+        )
+    except AppError as exc:
+        record_rejected_document_upload(
+            db,
+            authorized=authorized,
+            current_user=fresh_user,
+            reason_code=exc.error_code,
+            ip_address_hash=ip_address_hash,
+        )
+        raise
+
+    # Acquire Organization row lock AFTER malware scanning so slow AV IO never blocks other tenants,
+    # and hold the lock + locked consent check across quota check -> storage write -> DB commit.
     check_organization_upload_quota(
         db,
         settings=settings,
         authorized=authorized,
-        current_user=current_user,
+        current_user=fresh_user,
         incoming_bytes=validated.file_size_bytes,
         ip_address_hash=ip_address_hash,
+        lock_organization=True,
+    )
+    fresh_user = _verify_live_upload_authorization(
+        db,
+        authorized=authorized,
+        user_id=fresh_user.id,
+        ip_address_hash=ip_address_hash,
+        for_update_consent=True,
     )
 
     storage = storage_backend or get_document_storage(settings)
@@ -312,6 +429,7 @@ def complete_document_upload(
         storage_provider=stored.storage_provider,
         object_storage_bucket=stored.bucket,
         object_storage_key=stored.object_key,
+        encryption_key_id=stored.encryption_key_id,
         processing_status=DocumentProcessingStatus.PENDING,
     )
 
@@ -334,6 +452,8 @@ def complete_document_upload(
                 "file_size_bytes": validated.file_size_bytes,
                 "sha256_checksum": validated.sha256_checksum,
                 "consent_id": str(authorized.consent.id),
+                "malware_scanner": scan_result.scanner_name,
+                "malware_scan_active": scan_result.active,
             },
         )
         db.commit()
@@ -497,13 +617,14 @@ def _authorize_single_document_access(
     operation: str,
     purpose: str = DEFAULT_DOCUMENT_PURPOSE,
     ip_address_hash: str | None = None,
+    for_update: bool = False,
 ) -> tuple[MedicalDocument, str, uuid.UUID | None, uuid.UUID | None]:
     """Verify owning patient or consent-authorized tenant access to a single document.
 
     Always fails with uniform 403 when a document UUID does not exist or caller lacks access.
     Returns (document, effective_actor_role, effective_org_id, consent_id).
     """
-    doc = DocumentRepository(db).get_by_id(document_id)
+    doc = DocumentRepository(db).get_by_id(document_id, for_update=for_update)
     if doc is None:
         _record_document_access_denied(
             db,
@@ -804,7 +925,25 @@ def archive_document(
         operation="document.archive",
         purpose=purpose,
         ip_address_hash=ip_address_hash,
+        for_update=True,
     )
+    if doc.legal_hold:
+        _record_document_access_denied(
+            db,
+            actor_user_id=current_user.id,
+            actor_role=actor_role,
+            organization_id=org_id,
+            resource_type="medical_document",
+            resource_id=str(doc.id),
+            operation="document.archive",
+            reason="document_under_legal_hold",
+            ip_address_hash=ip_address_hash,
+        )
+        raise AppError(
+            "Medical document is protected by an active legal hold and cannot be archived.",
+            status_code=status.HTTP_409_CONFLICT,
+            error_code="document_under_legal_hold",
+        )
     if doc.document_status == DocumentStatus.ARCHIVED:
         raise AppError(
             "Medical document has already been archived.",

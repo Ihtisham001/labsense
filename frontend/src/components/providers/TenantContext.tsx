@@ -68,6 +68,13 @@ export function TenantProvider({ children }: { children: ReactNode }) {
       setUser(nextUser);
       if (!nextUser) {
         syncOrganizations([]);
+        if (typeof window !== "undefined") {
+          try {
+            window.sessionStorage.removeItem("labsense_smart_oauth_pending");
+          } catch {
+            // ignore storage errors
+          }
+        }
         return;
       }
       if (nextOrgs) {

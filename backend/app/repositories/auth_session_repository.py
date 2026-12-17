@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models.auth_session import AuthSession
@@ -51,3 +51,58 @@ class AuthSessionRepository(BaseRepository[AuthSession]):
             record.revoked_at = revoked_at
             record.revocation_reason = reason
             self.session.flush()
+
+    def list_active_for_user(
+        self, *, user_id: uuid.UUID, now: datetime
+    ) -> list[AuthSession]:
+        """List unrevoked, non-expired sessions for user security visibility."""
+        stmt = (
+            select(AuthSession)
+            .where(
+                AuthSession.user_id == user_id,
+                AuthSession.revoked_at.is_(None),
+                AuthSession.expires_at > now,
+            )
+            .order_by(AuthSession.created_at.desc())
+        )
+        return list(self.session.scalars(stmt).all())
+
+    def revoke_other_for_user(
+        self,
+        *,
+        user_id: uuid.UUID,
+        keep_session_id: uuid.UUID,
+        revoked_at: datetime,
+        reason: str,
+    ) -> int:
+        """Revoke every active session for user_id except the caller's current session."""
+        stmt = (
+            update(AuthSession)
+            .where(
+                AuthSession.user_id == user_id,
+                AuthSession.id != keep_session_id,
+                AuthSession.revoked_at.is_(None),
+            )
+            .values(revoked_at=revoked_at, revocation_reason=reason)
+        )
+        result = self.session.execute(stmt)
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    def revoke_all_for_user(
+        self,
+        *,
+        user_id: uuid.UUID,
+        revoked_at: datetime,
+        reason: str,
+    ) -> int:
+        """Revoke every active session belonging to a user (e.g. after password reset)."""
+        stmt = (
+            update(AuthSession)
+            .where(
+                AuthSession.user_id == user_id,
+                AuthSession.revoked_at.is_(None),
+            )
+            .values(revoked_at=revoked_at, revocation_reason=reason)
+        )
+        result = self.session.execute(stmt)
+        return int(getattr(result, "rowcount", 0) or 0)

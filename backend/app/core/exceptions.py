@@ -31,6 +31,40 @@ class AppError(Exception):
         self.clear_cookies = clear_cookies
 
 
+class TransientOcrProcessingError(Exception):
+    """Retryable infrastructure error raised during durable OCR execution."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_countdown: int = 5,
+        max_retries: int = 3,
+        error_category: str = "transient_error",
+    ) -> None:
+        super().__init__(message)
+        self.retry_countdown = retry_countdown
+        self.max_retries = max_retries
+        self.error_category = error_category
+
+
+class TransientIntegrationError(Exception):
+    """Retryable infrastructure/5xx error during durable outbound FHIR transfer."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_countdown: int = 5,
+        max_retries: int = 3,
+        error_category: str = "transient_integration_error",
+    ) -> None:
+        super().__init__(message)
+        self.retry_countdown = retry_countdown
+        self.max_retries = max_retries
+        self.error_category = error_category
+
+
 def _build_error_payload(
     error_code: str,
     message: str,
@@ -86,7 +120,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             for err in exc.errors()
         ]
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=_build_error_payload(
                 "validation_error",
                 "Request validation failed. Check field values and try again.",

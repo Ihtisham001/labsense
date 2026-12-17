@@ -17,6 +17,15 @@ class ConsentRepository(BaseRepository[PatientConsent]):
     def __init__(self, session: Session) -> None:
         super().__init__(session, PatientConsent)
 
+    def get_by_id(
+        self, consent_id: uuid.UUID, *, for_update: bool = False
+    ) -> PatientConsent | None:
+        """Fetch a consent record by primary key with optional row lock."""
+        stmt = select(PatientConsent).where(PatientConsent.id == consent_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return self.session.scalar(stmt)
+
     def get_by_id_for_organization(
         self, consent_id: uuid.UUID, organization_id: uuid.UUID
     ) -> PatientConsent | None:

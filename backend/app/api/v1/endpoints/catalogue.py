@@ -18,6 +18,7 @@ from app.schemas.test_catalogue import (
     CanonicalTestDetailResponse,
     CanonicalTestListResponse,
     CanonicalTestSummaryResponse,
+    CanonicalTestUpdateRequest,
     LabReferenceIntervalCreateRequest,
     LabReferenceIntervalResponse,
     LabReferenceIntervalUpdateRequest,
@@ -26,11 +27,14 @@ from app.schemas.test_catalogue import (
     SuggestMatchResponse,
     TestCategoryResponse,
     TestParameterAliasResponse,
+    TestParameterOrgOverrideResponse,
+    TestParameterOrgOverrideUpsertRequest,
     UnitConversionPreviewRequest,
     UnitConversionPreviewResponse,
     UnitConversionRuleResponse,
 )
 from app.services.test_catalogue_service import (
+    _resolve_catalogue_read_org_id,
     add_parameter_alias,
     convert_analyte_value,
     create_canonical_test,
@@ -42,7 +46,9 @@ from app.services.test_catalogue_service import (
     list_units_and_conversions,
     search_canonical_tests,
     suggest_canonical_match,
+    update_canonical_test,
     update_lab_reference_interval,
+    upsert_parameter_org_override,
 )
 
 router = APIRouter(prefix="/catalogue", tags=["test-catalogue"])
@@ -55,11 +61,15 @@ router = APIRouter(prefix="/catalogue", tags=["test-catalogue"])
 )
 def list_categories_endpoint(
     current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
     db: Session = Depends(get_db_session),
 ) -> list[TestCategoryResponse]:
-    """Return canonical diagnostic categories and test counts."""
-    _ = current_user
-    return list_test_categories(db)
+    """Return canonical diagnostic categories and test counts scoped safely to caller."""
+    return list_test_categories(
+        db,
+        current_user=current_user,
+        organization_id_header=organization_id_header,
+    )
 
 
 @router.get(
@@ -73,12 +83,14 @@ def search_tests_endpoint(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
     db: Session = Depends(get_db_session),
 ) -> CanonicalTestListResponse:
-    """Search canonical laboratory analytes without inventing reference intervals."""
-    _ = current_user
+    """Search global canonical analytes plus caller-scoped org definitions/overrides."""
     return search_canonical_tests(
         db,
+        current_user=current_user,
+        organization_id_header=organization_id_header,
         q=q,
         category_slug=category_slug,
         offset=offset,
@@ -129,6 +141,54 @@ def get_test_detail_endpoint(
     )
 
 
+@router.patch(
+    "/tests/{parameter_id}",
+    response_model=CanonicalTestSummaryResponse,
+    summary="Update a tenant-owned test or platform global test (never cross-tenant)",
+)
+def update_test_endpoint(
+    parameter_id: uuid.UUID,
+    payload: CanonicalTestUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
+    db: Session = Depends(get_db_session),
+    ip_hash: str = Depends(get_request_ip_hash),
+) -> CanonicalTestSummaryResponse:
+    """Update a tenant-owned canonical definition; shared global definitions remain immutable."""
+    return update_canonical_test(
+        db,
+        current_user=current_user,
+        parameter_id=parameter_id,
+        request=payload,
+        organization_id_header=organization_id_header,
+        ip_address_hash=ip_hash,
+    )
+
+
+@router.put(
+    "/tests/{parameter_id}/override",
+    response_model=TestParameterOrgOverrideResponse,
+    summary="Create or update an organization-specific override on a canonical test",
+)
+def upsert_test_org_override_endpoint(
+    parameter_id: uuid.UUID,
+    payload: TestParameterOrgOverrideUpsertRequest,
+    current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
+    db: Session = Depends(get_db_session),
+    ip_hash: str = Depends(get_request_ip_hash),
+) -> TestParameterOrgOverrideResponse:
+    """Persist tenant display/unit preference overrides without altering shared global tests."""
+    return upsert_parameter_org_override(
+        db,
+        current_user=current_user,
+        parameter_id=parameter_id,
+        request=payload,
+        organization_id_header=organization_id_header,
+        ip_address_hash=ip_hash,
+    )
+
+
 @router.get(
     "/aliases",
     response_model=list[TestParameterAliasResponse],
@@ -137,11 +197,16 @@ def get_test_detail_endpoint(
 def list_aliases_endpoint(
     q: str | None = Query(default=None, max_length=160),
     current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
     db: Session = Depends(get_db_session),
 ) -> list[TestParameterAliasResponse]:
-    """Return curated and custom laboratory aliases."""
-    _ = current_user
-    return list_aliases(db, q=q)
+    """Return curated global aliases plus caller-scoped organization aliases."""
+    return list_aliases(
+        db,
+        current_user=current_user,
+        organization_id_header=organization_id_header,
+        q=q,
+    )
 
 
 @router.post(
@@ -192,11 +257,16 @@ def list_units_endpoint(
 def list_conversion_rules_endpoint(
     parameter_id: uuid.UUID | None = Query(default=None),
     current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
     db: Session = Depends(get_db_session),
 ) -> list[UnitConversionRuleResponse]:
-    """Return analyte-bound conversion rules."""
-    _ = current_user
-    _, rules = list_units_and_conversions(db, parameter_id=parameter_id)
+    """Return analyte-bound conversion rules scoped safely to caller."""
+    _, rules = list_units_and_conversions(
+        db,
+        parameter_id=parameter_id,
+        current_user=current_user,
+        organization_id_header=organization_id_header,
+    )
     return rules
 
 
@@ -208,6 +278,7 @@ def list_conversion_rules_endpoint(
 def preview_conversion_endpoint(
     payload: UnitConversionPreviewRequest,
     current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
     db: Session = Depends(get_db_session),
 ) -> UnitConversionPreviewResponse:
     """Validate and preview an analyte-specific conversion without mutating records."""
@@ -219,6 +290,8 @@ def preview_conversion_endpoint(
         from_unit=payload.from_unit,
         to_unit=payload.to_unit,
         actor_user_id=current_user.id,
+        current_user=current_user,
+        organization_id_header=organization_id_header,
     )
     return preview
 
@@ -231,15 +304,19 @@ def preview_conversion_endpoint(
 def suggest_match_endpoint(
     payload: SuggestMatchRequest,
     current_user: User = Depends(get_current_user),
+    organization_id_header: uuid.UUID | None = Depends(get_optional_organization_id),
     db: Session = Depends(get_db_session),
 ) -> SuggestMatchResponse:
     """Return conservative canonical match suggestion without auto-confirming."""
-    _ = current_user
+    scope_org_id = _resolve_catalogue_read_org_id(
+        db, current_user=current_user, organization_id_header=organization_id_header
+    )
     result = suggest_canonical_match(
         db,
         raw_test_name=payload.raw_test_name,
         reported_unit=payload.unit,
         is_numeric=payload.is_numeric,
+        organization_id=scope_org_id,
     )
     db.commit()
     return result

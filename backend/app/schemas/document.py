@@ -26,9 +26,11 @@ class DocumentResponse(BaseModel):
     description: str | None = None
     document_date: date | None = None
     document_status: DocumentStatus
+    legal_hold: bool = False
     created_at: datetime
     updated_at: datetime
     archived_at: datetime | None = None
+    deleted_at: datetime | None = None
 
 
 class DocumentListResponse(BaseModel):
@@ -56,3 +58,20 @@ class DocumentArchiveResponse(BaseModel):
     archived_at: datetime
     archived_by_user_id: uuid.UUID | None
     archive_reason: str | None = None
+
+
+class DocumentLegalHoldRequest(BaseModel):
+    """Administrative payload toggling legal retention hold on a stored document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    legal_hold: bool
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class DocumentLegalHoldResponse(BaseModel):
+    """Updated legal hold state for a medical document."""
+
+    id: uuid.UUID
+    legal_hold: bool
+    legal_hold_reason: str | None = None

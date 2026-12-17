@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app.api.deps import get_db_session
 from app.core.config import get_settings
 from app.core.delivery import get_local_dev_mailbox
+from app.core.email_delivery import get_local_dev_email_outbox
 from app.core.rate_limit import reset_rate_limiter
 from app.main import create_app
 from app.models import Base
@@ -27,9 +28,11 @@ def clear_rate_limiter_state(
     get_settings.cache_clear()
     reset_rate_limiter()
     get_local_dev_mailbox().clear()
+    get_local_dev_email_outbox().clear()
     yield
     reset_rate_limiter()
     get_local_dev_mailbox().clear()
+    get_local_dev_email_outbox().clear()
     get_settings.cache_clear()
 
 

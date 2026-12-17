@@ -154,8 +154,30 @@ function RecordsPageContent() {
       }
     }
     void loadOrgPatientDocuments();
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+    };
   }, [user, hasClinicalOrgAccess, activeOrganization, loadedPatientId, categoryFilter, includeArchived]);
+
+  // Clear previously loaded patient documents, previews, and selection across logout/org/role changes.
+  useEffect(() => {
+    if (isAuthLoading) {
+      return;
+    }
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      if (!user || isViewerOnlyOrg) {
+        setDocuments([]);
+        setSelectedDoc(null);
+        setLoadedPatientId("");
+        revokePreview();
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isAuthLoading, user, isViewerOnlyOrg, activeOrganization?.id, revokePreview]);
 
   const handleLoadPatientDocuments = () => {
     const trimmed = patientIdInput.trim();
@@ -386,7 +408,11 @@ function RecordsPageContent() {
               <DocumentUploadCard
                 organizationId={activeOrganization.id}
                 organizationName={activeOrganization.name}
-                patientId={patientIdInput}
+                patientId={
+                  UUID_PATTERN.test(patientIdInput.trim())
+                    ? patientIdInput.trim()
+                    : loadedPatientId
+                }
                 onUploaded={handleUploadedDocument}
               />
             </div>
@@ -555,7 +581,7 @@ function RecordsPageContent() {
             </Card>
           ) : null}
 
-          {selectedDoc ? (
+          {user && !isViewerOnlyOrg && selectedDoc ? (
             <Card className="p-5">
               <div className="mb-4">
                 <h3 className="text-sm font-semibold text-slate-900">
@@ -674,7 +700,7 @@ function RecordsPageContent() {
             </Card>
           ) : null}
 
-          {selectedDoc ? (
+          {user && !isViewerOnlyOrg && selectedDoc ? (
             <OcrReviewPanel
               document={selectedDoc}
               organizationId={hasClinicalOrgAccess ? activeOrganization?.id : null}

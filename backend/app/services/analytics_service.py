@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 
 from fastapi import status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -15,7 +16,13 @@ from app.core.test_catalogue_seed import (
     normalize_unit_symbol,
 )
 from app.models.lab_report import LaboratoryReport, TestParameter, TestResult
-from app.models.organization import OrganizationRole
+from app.models.organization import (
+    Organization,
+    OrganizationRole,
+    OrganizationStatus,
+    PatientOrganization,
+    PatientOrganizationStatus,
+)
 from app.models.patient import Patient
 from app.models.test_catalogue import LabReferenceInterval, UnitConversionRule
 from app.models.user import User, UserRole
@@ -240,6 +247,45 @@ def _authorize_analytics_scope(
                 status_code=status.HTTP_403_FORBIDDEN,
                 error_code="analytics_access_denied",
             )
+        if organization_id_header is not None:
+            org_row = db.scalar(
+                select(Organization).where(
+                    Organization.id == organization_id_header,
+                    Organization.status == OrganizationStatus.ACTIVE,
+                )
+            )
+            patient_link = (
+                db.scalar(
+                    select(PatientOrganization).where(
+                        PatientOrganization.patient_id == own_patient.id,
+                        PatientOrganization.organization_id == organization_id_header,
+                        PatientOrganization.status == PatientOrganizationStatus.ACTIVE,
+                    )
+                )
+                if org_row is not None
+                else None
+            )
+            if org_row is None or patient_link is None:
+                audit_repo.record(
+                    actor_user_id=current_user.id,
+                    organization_id=organization_id_header,
+                    actor_role=current_user.role.value,
+                    action="analytics_access_denied",
+                    resource_type="organization",
+                    resource_id=str(organization_id_header),
+                    outcome="denied",
+                    ip_address_hash=ip_address_hash,
+                    metadata_json={
+                        "operation": operation,
+                        "reason": "patient_not_in_organization",
+                    },
+                )
+                db.commit()
+                raise AppError(
+                    "You do not have an active patient relationship with this organization.",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    error_code="analytics_access_denied",
+                )
         audit_repo.record(
             actor_user_id=current_user.id,
             organization_id=organization_id_header,
@@ -622,9 +668,7 @@ def _build_measurement_point(
 
     if is_numeric and orig_num is not None:
         norm_orig_unit = normalize_unit_symbol(orig_unit)
-        norm_target = (
-            normalize_unit_symbol(target_chart_unit) if target_chart_unit else norm_orig_unit
-        )
+        norm_target = normalize_unit_symbol(target_chart_unit) if target_chart_unit else None
 
         if (
             result.unit_conversion_applied
@@ -1089,6 +1133,7 @@ def get_patient_analytics_overview(
     purpose: str = DEFAULT_ANALYTICS_PURPOSE,
     ip_address_hash: str | None = None,
     settings: Settings | None = None,
+    authorization_operation: str = "analytics.overview.read",
 ) -> PatientAnalyticsOverviewResponse:
     """Return authorized longitudinal biomarker trajectories, comparisons, and pattern flags."""
     _validate_date_range(start_date, end_date)
@@ -1097,7 +1142,7 @@ def get_patient_analytics_overview(
         current_user=current_user,
         patient_id=patient_id,
         organization_id_header=organization_id_header,
-        operation="analytics.overview.read",
+        operation=authorization_operation,
         purpose=purpose,
         ip_address_hash=ip_address_hash,
     )
@@ -1291,6 +1336,16 @@ def get_biomarker_detail(
             status_code=status.HTTP_404_NOT_FOUND,
             error_code="test_parameter_not_found",
         )
+    if (
+        scope_org_id is not None
+        and param.organization_id is not None
+        and param.organization_id != scope_org_id
+    ):
+        raise AppError(
+            "Cross-organization access to laboratory biomarker definitions is prohibited.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code="cross_tenant_access_denied",
+        )
 
     repo = LongitudinalAnalyticsRepository(db)
     filtered_rows = repo.fetch_verified_measurements(
@@ -1300,6 +1355,12 @@ def get_biomarker_detail(
         start_date=start_date,
         end_date=end_date,
     )
+    if scope_org_id is None and param.organization_id is not None and not filtered_rows:
+        raise AppError(
+            "Canonical test parameter was not found for this patient.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="test_parameter_not_found",
+        )
     org_ids: set[uuid.UUID] = {
         rpt.organization_id
         for _res, rpt, _p, _iv in filtered_rows

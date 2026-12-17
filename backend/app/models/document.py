@@ -4,7 +4,7 @@ import enum
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, Date, DateTime, Enum, ForeignKey, Index, String, Uuid
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, Enum, ForeignKey, Index, String, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -132,6 +132,11 @@ class MedicalDocument(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default=DocumentProcessingStatus.PENDING,
     )
     retention_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    legal_hold: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    legal_hold_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), index=True, nullable=True
+    )
 
     patient = relationship("Patient", back_populates="documents")
     laboratory_reports = relationship("LaboratoryReport", back_populates="document")

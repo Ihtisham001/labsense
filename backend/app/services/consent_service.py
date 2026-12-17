@@ -128,7 +128,7 @@ def grant_patient_consent(
         if grantee_membership is None or grantee_membership.status != MembershipStatus.ACTIVE:
             raise AppError(
                 "Specified practitioner does not hold active membership in the organization.",
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 error_code="invalid_consent_grantee",
             )
 
@@ -136,7 +136,7 @@ def grant_patient_consent(
     if request.expires_at is not None and ensure_utc(request.expires_at) <= now:
         raise AppError(
             "Consent expiration timestamp must be in the future.",
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             error_code="invalid_consent_expiration",
         )
 
@@ -283,7 +283,7 @@ def revoke_patient_consent(
     audit_repo = AuditRepository(db)
     now = datetime.now(UTC)
 
-    consent = consent_repo.get_by_id(consent_id)
+    consent = consent_repo.get_by_id(consent_id, for_update=True)
     patient = patient_repo.get_active_by_id(consent.patient_id) if consent is not None else None
     is_owning_patient = (
         consent is not None

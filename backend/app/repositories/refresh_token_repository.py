@@ -22,7 +22,7 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
         """Fetch a refresh-token record by its SHA-256 hash."""
         stmt = select(RefreshToken).where(RefreshToken.token_hash == token_hash)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self.session.scalar(stmt)
 
     def create_token(
@@ -61,3 +61,22 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
             .values(revoked_at=revoked_at, revocation_reason=reason)
         )
         self.session.execute(stmt)
+
+    def revoke_all_for_user(
+        self,
+        *,
+        user_id: uuid.UUID,
+        revoked_at: datetime,
+        reason: str,
+    ) -> int:
+        """Revoke all active refresh tokens belonging to a user."""
+        stmt = (
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == user_id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=revoked_at, revocation_reason=reason)
+        )
+        result = self.session.execute(stmt)
+        return int(getattr(result, "rowcount", 0) or 0)

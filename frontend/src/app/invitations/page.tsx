@@ -92,8 +92,19 @@ export default function InvitationsPage() {
   }, [activeOrganization, canManageInvitations]);
 
   useEffect(() => {
-    if (authLoading || !user || !activeOrganization || !canManageInvitations) {
+    if (authLoading) {
       return;
+    }
+    if (!user || !activeOrganization || !canManageInvitations) {
+      let active = true;
+      Promise.resolve().then(() => {
+        if (!active) return;
+        setInvitations([]);
+        setDevMailbox([]);
+      });
+      return () => {
+        active = false;
+      };
     }
 
     const orgId = activeOrganization.id;

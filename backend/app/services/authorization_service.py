@@ -25,6 +25,96 @@ from app.repositories.consent_repository import ConsentRepository
 from app.repositories.organization_repository import OrganizationRepository
 from app.repositories.patient_repository import PatientRepository
 
+# Canonical consent purposes and strict endpoint/operation allowlists.
+# "clinical_review" is preserved explicitly as a documented backward-compatibility
+# clinical review scope for existing tenant consents; narrower domain purposes fail
+# closed when used on unrelated clinical endpoints.
+CANONICAL_CONSENT_PURPOSES: frozenset[str] = frozenset(
+    {
+        "clinical_review",
+        "patient_identity",
+        "document_management",
+        "medical_records_view",
+        "ocr_extraction",
+        "lab_analytics",
+        "ai_summary",
+        "report_generation",
+        "fhir_export",
+        "external_data_sharing",
+        "inbound_fhir_ingestion",
+    }
+)
+
+_DOCUMENT_PURPOSES: frozenset[str] = frozenset(
+    {"clinical_review", "document_management", "medical_records_view"}
+)
+_OCR_PURPOSES: frozenset[str] = frozenset(
+    {"clinical_review", "ocr_extraction", "document_management", "medical_records_view"}
+)
+_PATIENT_IDENTITY_PURPOSES: frozenset[str] = frozenset(
+    {"clinical_review", "patient_identity", "medical_records_view"}
+)
+_ANALYTICS_PURPOSES: frozenset[str] = frozenset({"clinical_review", "lab_analytics"})
+_AI_SUMMARY_PURPOSES: frozenset[str] = frozenset(
+    {"clinical_review", "lab_analytics", "ai_summary"}
+)
+_REPORT_PURPOSES: frozenset[str] = frozenset(
+    {"clinical_review", "lab_analytics", "report_generation"}
+)
+_FHIR_EXPORT_PURPOSES: frozenset[str] = frozenset(
+    {"clinical_review", "fhir_export", "external_data_sharing"}
+)
+_INBOUND_FHIR_PURPOSES: frozenset[str] = frozenset(
+    {"clinical_review", "inbound_fhir_ingestion"}
+)
+
+OPERATION_ALLOWED_CONSENT_PURPOSES: dict[str, frozenset[str]] = {
+    "patient.profile.read": _PATIENT_IDENTITY_PURPOSES,
+    "patient.summary.read": _PATIENT_IDENTITY_PURPOSES,
+    "document.upload": _DOCUMENT_PURPOSES,
+    "document.upload.complete": _DOCUMENT_PURPOSES,
+    "document.list": _DOCUMENT_PURPOSES,
+    "document.view": _DOCUMENT_PURPOSES,
+    "document.download": _DOCUMENT_PURPOSES,
+    "document.preview": _DOCUMENT_PURPOSES,
+    "document.archive": _DOCUMENT_PURPOSES,
+    "ocr.process": _OCR_PURPOSES,
+    "ocr.status.read": _OCR_PURPOSES,
+    "ocr.results.list": _OCR_PURPOSES,
+    "ocr.candidate.edit": _OCR_PURPOSES,
+    "ocr.candidate.mapping": _OCR_PURPOSES,
+    "ocr.candidate.approve": _OCR_PURPOSES,
+    "ocr.candidate.reject": _OCR_PURPOSES,
+    "ocr.job.retry": _OCR_PURPOSES,
+    "ocr.execute": _OCR_PURPOSES,
+    "analytics.overview.read": _ANALYTICS_PURPOSES,
+    "analytics.biomarker.read": _ANALYTICS_PURPOSES,
+    "analytics.results.list": _ANALYTICS_PURPOSES,
+    "ai_summary.generate": _AI_SUMMARY_PURPOSES,
+    "ai_summary.list": _AI_SUMMARY_PURPOSES,
+    "ai_summary.read": _AI_SUMMARY_PURPOSES,
+    "ai_summary.delete": _AI_SUMMARY_PURPOSES,
+    "report.generate": _REPORT_PURPOSES,
+    "report.list": _REPORT_PURPOSES,
+    "report.view": _REPORT_PURPOSES,
+    "report.download": _REPORT_PURPOSES,
+    "report.delete": _REPORT_PURPOSES,
+    "fhir_export_patient_bundle": _FHIR_EXPORT_PURPOSES,
+    "fhir_export_report_bundle": _FHIR_EXPORT_PURPOSES,
+    "fhir_export_patient": _FHIR_EXPORT_PURPOSES,
+    "fhir_export_diagnostic_report": _FHIR_EXPORT_PURPOSES,
+    "fhir_export_observation": _FHIR_EXPORT_PURPOSES,
+    "fhir_export_document_reference": _FHIR_EXPORT_PURPOSES,
+    "fhir_export_consent": _FHIR_EXPORT_PURPOSES,
+    "fhir_validate_payload": _FHIR_EXPORT_PURPOSES,
+    "fhir_list_exports": _FHIR_EXPORT_PURPOSES,
+    "integration_outbound_transfer_queue": _FHIR_EXPORT_PURPOSES,
+    "integration_outbound_transfer_execute": _FHIR_EXPORT_PURPOSES,
+    "integration_outbound_transfer_send_recheck": _FHIR_EXPORT_PURPOSES,
+    "inbound_manual_patient_match": _INBOUND_FHIR_PURPOSES,
+    "inbound_quarantine_approve": _INBOUND_FHIR_PURPOSES,
+}
+
 
 def ensure_utc(dt: datetime) -> datetime:
     """Normalize SQLite naive datetimes to UTC for expiration comparisons."""
@@ -238,7 +328,39 @@ def authorize_patient_clinical_access(
         )
 
     # Step 5: Appropriate patient consent exists for (patient, organization, purpose) and is active.
+    allowed_purposes = OPERATION_ALLOWED_CONSENT_PURPOSES.get(operation)
     normalized_purpose = purpose.strip().lower()
+    if (
+        allowed_purposes is None
+        or normalized_purpose not in CANONICAL_CONSENT_PURPOSES
+        or normalized_purpose not in allowed_purposes
+    ):
+        audit_repo.record(
+            actor_user_id=current_user.id,
+            organization_id=org_context.organization.id,
+            actor_role=org_context.membership.role.value,
+            action="authz.patient_access_denied",
+            resource_type="patient",
+            resource_id=str(patient.id),
+            outcome="denied",
+            ip_address_hash=ip_address_hash,
+            metadata_json={
+                "reason": (
+                    "unsupported_clinical_operation"
+                    if allowed_purposes is None
+                    else "purpose_not_permitted_for_operation"
+                ),
+                "purpose": normalized_purpose,
+                "operation": operation,
+            },
+        )
+        db.commit()
+        raise AppError(
+            "Requested consent purpose is not valid or not permitted for this clinical operation.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code="consent_purpose_mismatch",
+        )
+
     consents = consent_repo.find_by_patient_org_purpose(
         patient_id=patient.id,
         organization_id=org_context.organization.id,

@@ -88,8 +88,18 @@ export default function PatientProfilePage() {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    if (authLoading || !user) {
+    if (authLoading) {
       return;
+    }
+    if (!user) {
+      let active = true;
+      Promise.resolve().then(() => {
+        if (!active) return;
+        setProfile(null);
+      });
+      return () => {
+        active = false;
+      };
     }
 
     const controller = new AbortController();

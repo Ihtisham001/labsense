@@ -12,6 +12,8 @@ import {
 export const CLIENT_MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(["application/pdf", "image/jpeg", "image/jpg", "image/png"]);
 const ALLOWED_EXTENSIONS = [".pdf", ".jpg", ".jpeg", ".png"];
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export function validateDocumentFileForClient(file: File): string | null {
   if (file.size <= 0) {
@@ -87,8 +89,8 @@ export function DocumentUploadCard({
     setErrorMessage(null);
     setSuccessMessage(null);
 
-    if (!patientId.trim()) {
-      setErrorMessage("Enter a target Patient UUID before uploading.");
+    if (!UUID_PATTERN.test(patientId.trim())) {
+      setErrorMessage("Enter a valid target Patient UUID before uploading.");
       return;
     }
     if (!selectedFile) {

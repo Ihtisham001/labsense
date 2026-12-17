@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.consent import ConsentStatus
+from app.services.authorization_service import CANONICAL_CONSENT_PURPOSES
 
 
 class ConsentGrantRequest(BaseModel):
@@ -24,10 +25,15 @@ class ConsentGrantRequest(BaseModel):
     @field_validator("purpose")
     @classmethod
     def normalize_purpose(cls, value: str) -> str:
-        """Normalize consent purpose string."""
+        """Normalize and validate consent purpose against canonical LabSense scopes."""
         cleaned = value.strip().lower()
         if len(cleaned) < 2:
             raise ValueError("Consent purpose must contain at least 2 characters.")
+        if cleaned not in CANONICAL_CONSENT_PURPOSES:
+            raise ValueError(
+                "Unsupported consent purpose. Allowed values: "
+                + ", ".join(sorted(CANONICAL_CONSENT_PURPOSES))
+            )
         return cleaned
 
 

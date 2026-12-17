@@ -26,6 +26,8 @@ from app.models.user import User
 from app.schemas.document import (
     DocumentArchiveRequest,
     DocumentArchiveResponse,
+    DocumentLegalHoldRequest,
+    DocumentLegalHoldResponse,
     DocumentListResponse,
     DocumentResponse,
 )
@@ -42,6 +44,7 @@ from app.services.document_service import (
     prepare_document_preview,
     record_rejected_document_upload,
 )
+from app.services.retention_service import set_document_legal_hold
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["Medical Documents"])
@@ -302,6 +305,8 @@ def download_document_endpoint(
             doc.original_filename, disposition="attachment"
         ),
         "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Cross-Origin-Resource-Policy": "same-origin",
         "Cache-Control": "no-store, private, max-age=0",
         "Pragma": "no-cache",
         "Content-Security-Policy": "default-src 'none'; sandbox",
@@ -335,4 +340,31 @@ def archive_document_endpoint(
         organization_id_header=organization_id_header,
         purpose=purpose.strip().lower() or DEFAULT_DOCUMENT_PURPOSE,
         ip_address_hash=ip_hash,
+    )
+
+
+@router.post(
+    "/documents/{document_id}/legal-hold",
+    response_model=DocumentLegalHoldResponse,
+    summary="Enable or release legal hold on a medical document (Platform Admin only)",
+)
+def set_document_legal_hold_endpoint(
+    document_id: uuid.UUID,
+    payload: DocumentLegalHoldRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_session),
+    ip_hash: str = Depends(get_request_ip_hash),
+) -> DocumentLegalHoldResponse:
+    doc = set_document_legal_hold(
+        db,
+        document_id=document_id,
+        legal_hold=payload.legal_hold,
+        reason=payload.reason,
+        current_user=current_user,
+        ip_address_hash=ip_hash,
+    )
+    return DocumentLegalHoldResponse(
+        id=doc.id,
+        legal_hold=doc.legal_hold,
+        legal_hold_reason=doc.legal_hold_reason,
     )

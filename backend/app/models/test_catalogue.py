@@ -11,6 +11,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -18,18 +19,35 @@ from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class TestParameterAlias(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """Alternative laboratory report label mapped to a canonical TestParameter."""
+    """Alternative laboratory report label mapped globally or per-organization."""
 
     __tablename__ = "test_parameter_aliases"
     __table_args__ = (
         Index(
-            "uq_test_param_alias_param_norm",
+            "uq_test_param_alias_global_norm",
             "parameter_id",
             "normalized_alias",
             unique=True,
+            postgresql_where=text("organization_id IS NULL"),
+            sqlite_where=text("organization_id IS NULL"),
+        ),
+        Index(
+            "uq_test_param_alias_org_norm",
+            "organization_id",
+            "parameter_id",
+            "normalized_alias",
+            unique=True,
+            postgresql_where=text("organization_id IS NOT NULL"),
+            sqlite_where=text("organization_id IS NOT NULL"),
         ),
     )
 
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
     parameter_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("test_parameters.id", ondelete="CASCADE"),
@@ -42,7 +60,53 @@ class TestParameterAlias(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     match_priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
+    organization = relationship("Organization")
     parameter = relationship("TestParameter", back_populates="aliases")
+
+
+class TestParameterOrgOverride(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Organization-specific display/unit preferences over a global TestParameter."""
+
+    __tablename__ = "test_parameter_org_overrides"
+    __table_args__ = (
+        Index(
+            "uq_test_param_org_override_org_param",
+            "organization_id",
+            "parameter_id",
+            unique=True,
+        ),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    parameter_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("test_parameters.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    custom_display_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    custom_category: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    preferred_unit: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    is_hidden: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    organization = relationship("Organization")
+    parameter = relationship("TestParameter", back_populates="org_overrides")
 
 
 class LabUnit(UUIDPrimaryKeyMixin, TimestampMixin, Base):

@@ -34,6 +34,7 @@ class TestParameterAliasResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    organization_id: uuid.UUID | None = None
     parameter_id: uuid.UUID
     canonical_test_name: str
     canonical_test_code: str
@@ -87,10 +88,28 @@ class LabReferenceIntervalResponse(BaseModel):
     updated_at: datetime
 
 
+class TestParameterOrgOverrideResponse(BaseModel):
+    """Organization-scoped display and preference override over a canonical analyte."""
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    parameter_id: uuid.UUID
+    parameter_code: str
+    parameter_name: str
+    custom_display_name: str | None = None
+    custom_category: str | None = None
+    preferred_unit: str | None = None
+    notes: str | None = None
+    is_hidden: bool = False
+    version: int
+    updated_at: datetime
+
+
 class CanonicalTestSummaryResponse(BaseModel):
     """Canonical laboratory test catalogue item."""
 
     id: uuid.UUID
+    organization_id: uuid.UUID | None = None
     code: str
     name: str
     category: str
@@ -100,8 +119,10 @@ class CanonicalTestSummaryResponse(BaseModel):
     standard_unit: str
     description: str | None = None
     is_active: bool
+    version: int = 1
     aliases: list[str] = Field(default_factory=list)
     conversion_rule_count: int = 0
+    org_override: TestParameterOrgOverrideResponse | None = None
 
 
 class CanonicalTestDetailResponse(CanonicalTestSummaryResponse):
@@ -138,6 +159,36 @@ class CanonicalTestCreateRequest(BaseModel):
     value_type: Literal["numeric", "qualitative", "mixed"] = "numeric"
     loinc_code: str | None = Field(default=None, max_length=32)
     description: str | None = Field(default=None, max_length=1000)
+
+
+class CanonicalTestUpdateRequest(BaseModel):
+    """Authorized request to update a tenant-owned test or platform global test."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    category: str | None = Field(default=None, min_length=1, max_length=80)
+    category_slug: str | None = Field(default=None, max_length=64)
+    loinc_code: str | None = Field(default=None, max_length=32)
+    description: str | None = Field(default=None, max_length=1000)
+    is_active: bool | None = None
+    expected_version: int | None = Field(default=None, ge=1)
+    resolution_strategy: Literal["fail_on_conflict", "last_write_wins"] = "fail_on_conflict"
+
+
+class TestParameterOrgOverrideUpsertRequest(BaseModel):
+    """Tenant-scoped override settings on a canonical analyte without mutating global seed."""
+
+    __test__ = False
+    model_config = ConfigDict(extra="forbid")
+
+    custom_display_name: str | None = Field(default=None, max_length=160)
+    custom_category: str | None = Field(default=None, max_length=80)
+    preferred_unit: str | None = Field(default=None, max_length=32)
+    notes: str | None = Field(default=None, max_length=255)
+    is_hidden: bool = False
+    expected_version: int | None = Field(default=None, ge=1)
+    resolution_strategy: Literal["fail_on_conflict", "last_write_wins"] = "fail_on_conflict"
 
 
 class AliasCreateRequest(BaseModel):

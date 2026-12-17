@@ -34,7 +34,15 @@ export default function DashboardPage() {
 
   useEffect(() => {
     if (!user || user.role !== "patient") {
-      return;
+      let active = true;
+      Promise.resolve().then(() => {
+        if (!active) return;
+        setPatientOverview(null);
+        setActiveGroupKey(null);
+      });
+      return () => {
+        active = false;
+      };
     }
     const controller = new AbortController();
     fetchMyAnalyticsOverview(
@@ -101,6 +109,7 @@ export default function DashboardPage() {
           </Card>
 
           <BiomarkerTrendPanel
+            key={`${patientOverview.patient_id}:${activeOrganization?.id ?? "self"}:${liveSeries.group_key}`}
             patientId={patientOverview.patient_id}
             organizationId={activeOrganization?.id ?? null}
             series={liveSeries}

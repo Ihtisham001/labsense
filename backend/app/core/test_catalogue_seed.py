@@ -7,10 +7,25 @@ Safety guarantees:
 """
 
 import re
+import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    Uuid,
+    column,
+    func,
+    inspect,
+    select,
+    table,
+)
 from sqlalchemy.orm import Session
 
 from app.models.lab_report import TestParameter
@@ -1107,11 +1122,171 @@ SEED_CANONICAL_TESTS: tuple[CanonicalTestSpec, ...] = (
 )
 
 
+def _seed_catalogue_pre_0021_core(db: Session) -> None:
+    """Seed canonical units, tests, aliases, and conversions on pre-0021 schemas."""
+    units_tbl = table(
+        "lab_units",
+        column("id", Uuid()),
+        column("code", String),
+        column("display_name", String),
+        column("dimension", String),
+        column("is_active", Boolean),
+        column("created_at", DateTime(timezone=True)),
+        column("updated_at", DateTime(timezone=True)),
+    )
+    params_tbl = table(
+        "test_parameters",
+        column("id", Uuid()),
+        column("code", String),
+        column("name", String),
+        column("category", String),
+        column("category_slug", String),
+        column("loinc_code", String),
+        column("value_type", String),
+        column("standard_unit", String),
+        column("description", Text),
+        column("is_active", Boolean),
+        column("created_at", DateTime(timezone=True)),
+        column("updated_at", DateTime(timezone=True)),
+    )
+    aliases_tbl = table(
+        "test_parameter_aliases",
+        column("id", Uuid()),
+        column("parameter_id", Uuid()),
+        column("alias_name", String),
+        column("normalized_alias", String),
+        column("is_ambiguous", Boolean),
+        column("match_priority", Integer),
+        column("notes", String),
+        column("created_at", DateTime(timezone=True)),
+        column("updated_at", DateTime(timezone=True)),
+    )
+    conv_tbl = table(
+        "unit_conversion_rules",
+        column("id", Uuid()),
+        column("parameter_id", Uuid()),
+        column("from_unit", String),
+        column("to_unit", String),
+        column("multiplier", Numeric),
+        column("offset_value", Numeric),
+        column("formula_description", String),
+        column("scientific_basis", String),
+        column("is_active", Boolean),
+        column("created_at", DateTime(timezone=True)),
+        column("updated_at", DateTime(timezone=True)),
+    )
+    now = datetime.now(UTC)
+
+    for unit_spec in SEED_UNITS:
+        existing_id = db.scalar(select(units_tbl.c.id).where(units_tbl.c.code == unit_spec.code))
+        if existing_id is None:
+            db.execute(
+                units_tbl.insert().values(
+                    id=uuid.uuid4(),
+                    code=unit_spec.code,
+                    display_name=unit_spec.display_name,
+                    dimension=unit_spec.dimension,
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+    for test_spec in SEED_CANONICAL_TESTS:
+        param_id = db.scalar(
+            select(params_tbl.c.id).where(
+                (func.lower(params_tbl.c.code) == test_spec.code.lower())
+                | (func.lower(params_tbl.c.name) == test_spec.name.lower())
+            )
+        )
+        if param_id is None:
+            param_id = uuid.uuid4()
+            db.execute(
+                params_tbl.insert().values(
+                    id=param_id,
+                    code=test_spec.code,
+                    name=test_spec.name,
+                    category=test_spec.category,
+                    category_slug=test_spec.category_slug,
+                    loinc_code=test_spec.loinc_code,
+                    value_type=test_spec.value_type,
+                    standard_unit=test_spec.standard_unit,
+                    description=test_spec.description,
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+        seen_norms = set(
+            db.scalars(
+                select(aliases_tbl.c.normalized_alias).where(
+                    aliases_tbl.c.parameter_id == param_id
+                )
+            ).all()
+        )
+        for alias_spec in test_spec.aliases:
+            norm = normalize_test_label(alias_spec.alias_name)
+            if not norm or norm in seen_norms:
+                continue
+            seen_norms.add(norm)
+            db.execute(
+                aliases_tbl.insert().values(
+                    id=uuid.uuid4(),
+                    parameter_id=param_id,
+                    alias_name=alias_spec.alias_name,
+                    normalized_alias=norm,
+                    is_ambiguous=alias_spec.is_ambiguous,
+                    match_priority=alias_spec.priority,
+                    notes=alias_spec.notes,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+        for conv in test_spec.conversions:
+            existing_conv = db.scalar(
+                select(conv_tbl.c.id).where(
+                    conv_tbl.c.parameter_id == param_id,
+                    conv_tbl.c.from_unit == conv.from_unit,
+                    conv_tbl.c.to_unit == conv.to_unit,
+                )
+            )
+            if existing_conv is None:
+                db.execute(
+                    conv_tbl.insert().values(
+                        id=uuid.uuid4(),
+                        parameter_id=param_id,
+                        from_unit=conv.from_unit,
+                        to_unit=conv.to_unit,
+                        multiplier=conv.multiplier,
+                        offset_value=conv.offset_value,
+                        formula_description=conv.formula_description,
+                        scientific_basis=conv.scientific_basis,
+                        is_active=True,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+
+    db.flush()
+
+
 def ensure_catalogue_seeded(db: Session) -> None:
-    """Idempotently ensure canonical units, tests, aliases, and conversion rules exist."""
+    """Idempotently ensure global canonical units, tests, aliases, and conversion rules exist."""
+    bind = db.get_bind()
+    if bind is not None:
+        tp_cols = {c["name"] for c in inspect(bind).get_columns("test_parameters")}
+        if "organization_id" not in tp_cols:
+            _seed_catalogue_pre_0021_core(db)
+            return
+
     existing_unit_codes = set(db.scalars(select(LabUnit.code)).all())
     existing_param_codes = {
-        code.lower() for code in db.scalars(select(TestParameter.code)).all()
+        code.lower()
+        for code in db.scalars(
+            select(TestParameter.code).where(TestParameter.organization_id.is_(None))
+        ).all()
     }
     expected_rule_count = sum(len(spec.conversions) for spec in SEED_CANONICAL_TESTS)
     existing_rule_count = db.scalar(select(func.count(UnitConversionRule.id))) or 0
@@ -1139,12 +1314,14 @@ def ensure_catalogue_seeded(db: Session) -> None:
     for test_spec in SEED_CANONICAL_TESTS:
         param = db.scalar(
             select(TestParameter).where(
+                TestParameter.organization_id.is_(None),
                 (func.lower(TestParameter.code) == test_spec.code.lower())
-                | (func.lower(TestParameter.name) == test_spec.name.lower())
+                | (func.lower(TestParameter.name) == test_spec.name.lower()),
             )
         )
         if param is None:
             param = TestParameter(
+                organization_id=None,
                 code=test_spec.code,
                 name=test_spec.name,
                 category=test_spec.category,
@@ -1165,12 +1342,13 @@ def ensure_catalogue_seeded(db: Session) -> None:
             if not param.description and test_spec.description:
                 param.description = test_spec.description
 
-        # Add curated aliases without overwriting custom aliases or repeating normalized keys.
+        # Add curated global aliases without touching tenant-scoped aliases.
         seen_norms_for_param: set[str] = {
             row
             for row in db.scalars(
                 select(TestParameterAlias.normalized_alias).where(
-                    TestParameterAlias.parameter_id == param.id
+                    TestParameterAlias.parameter_id == param.id,
+                    TestParameterAlias.organization_id.is_(None),
                 )
             ).all()
         }
@@ -1181,6 +1359,7 @@ def ensure_catalogue_seeded(db: Session) -> None:
             seen_norms_for_param.add(norm)
             db.add(
                 TestParameterAlias(
+                    organization_id=None,
                     parameter_id=param.id,
                     alias_name=alias_spec.alias_name,
                     normalized_alias=norm,

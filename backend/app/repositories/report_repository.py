@@ -14,8 +14,12 @@ class GeneratedReportRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def get_by_id(self, report_id: uuid.UUID) -> GeneratedReport | None:
+    def get_by_id(
+        self, report_id: uuid.UUID, *, for_update: bool = False
+    ) -> GeneratedReport | None:
         stmt = select(GeneratedReport).where(GeneratedReport.id == report_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self.session.scalar(stmt)
 
     def list_for_patient(

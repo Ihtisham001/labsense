@@ -113,11 +113,36 @@ class LaboratoryReport(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
 
 class TestParameter(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """Canonical laboratory analyte definition (e.g., Hemoglobin, Fasting Glucose)."""
+    """Canonical or organization-scoped laboratory analyte definition."""
 
+    __test__ = False
     __tablename__ = "test_parameters"
+    __table_args__ = (
+        Index("ix_test_parameters_code", "code"),
+        Index(
+            "uq_test_parameters_global_code",
+            "code",
+            unique=True,
+            postgresql_where=text("organization_id IS NULL"),
+            sqlite_where=text("organization_id IS NULL"),
+        ),
+        Index(
+            "uq_test_parameters_org_code",
+            "organization_id",
+            "code",
+            unique=True,
+            postgresql_where=text("organization_id IS NOT NULL"),
+            sqlite_where=text("organization_id IS NOT NULL"),
+        ),
+    )
 
-    code: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
     name: Mapped[str] = mapped_column(String(160), nullable=False)
     category: Mapped[str] = mapped_column(String(80), index=True, nullable=False)
     category_slug: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
@@ -134,10 +159,19 @@ class TestParameter(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("true")
     )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
 
+    organization = relationship("Organization")
     results = relationship("TestResult", back_populates="parameter")
     aliases = relationship(
         "TestParameterAlias",
+        back_populates="parameter",
+        cascade="all, delete-orphan",
+    )
+    org_overrides = relationship(
+        "TestParameterOrgOverride",
         back_populates="parameter",
         cascade="all, delete-orphan",
     )
@@ -157,6 +191,7 @@ class TestResult(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     dictionary entry are preserved verbatim without inventing normalizations or ranges.
     """
 
+    __test__ = False
     __tablename__ = "test_results"
     __table_args__ = (
         Index(

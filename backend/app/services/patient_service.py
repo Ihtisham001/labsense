@@ -87,6 +87,11 @@ def update_my_patient_profile(
             setattr(patient, field_name, new_value)
             changed_fields.append(field_name)
 
+    if "phone_number" in changed_fields:
+        # Self-entered phone numbers are never treated as verified identity.
+        patient.phone_verified = False
+        patient.phone_verified_at = None
+
     if "gender" in updates:
         patient.sex = updates["gender"]
 
@@ -128,6 +133,7 @@ def get_patient_profile_by_id(
             date_of_birth=own_patient.date_of_birth,
             gender=own_patient.gender or own_patient.sex,
             phone_number=own_patient.phone_number,
+            phone_verified=bool(own_patient.phone_verified),
             email=own_patient.email,
             blood_group=own_patient.blood_group,
             address=own_patient.address,
@@ -167,6 +173,7 @@ def get_patient_profile_by_id(
         date_of_birth=p.date_of_birth,
         gender=p.gender or p.sex,
         phone_number=p.phone_number,
+        phone_verified=bool(p.phone_verified),
         email=p.email,
         blood_group=p.blood_group,
         address=p.address,

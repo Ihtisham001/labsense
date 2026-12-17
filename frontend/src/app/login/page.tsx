@@ -22,14 +22,19 @@ import { Badge } from "@/components/ui/Badge";
 import { Card } from "@/components/ui/Card";
 import {
   ApiRequestError,
+  confirmEmailVerification,
+  confirmPasswordReset,
   fetchCurrentUser,
   fetchMyOrganizations,
   loginWithPassword,
   logoutAuthSession,
   refreshAuthSession,
   registerAccount,
+  requestEmailVerification,
+  requestPasswordReset,
   resetClientAuthState,
   restoreAuthenticatedSession,
+  verifyMfaChallenge,
 } from "@/lib/api";
 import type { AuthUser, OrganizationRole, UserOrganization, UserRole } from "@/types/labsense";
 
@@ -83,6 +88,30 @@ export default function LoginPage() {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [session, setSession] = useState<ActiveSession | null>(null);
+  const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
+  const [mfaCode, setMfaCode] = useState("");
+  const [recoveryPanel, setRecoveryPanel] = useState<"none" | "reset" | "verify">(() => {
+    if (typeof window === "undefined") return "none";
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("verify_token")) return "verify";
+    if (params.get("reset_token")) return "reset";
+    return "none";
+  });
+  const [recoveryEmail, setRecoveryEmail] = useState("");
+  const [recoveryToken, setRecoveryToken] = useState(() => {
+    if (typeof window === "undefined") return "";
+    const params = new URLSearchParams(window.location.search);
+    return params.get("verify_token") || params.get("reset_token") || "";
+  });
+  const [recoveryNewPassword, setRecoveryNewPassword] = useState("");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("verify_token") || params.get("reset_token")) {
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -170,6 +199,20 @@ export default function LoginPage() {
               password,
             });
 
+      if ("mfa_required" in issued && issued.mfa_required) {
+        setMfaChallengeToken(issued.mfa_challenge_token);
+        setPassword("");
+        setStatusMessage("Enter your 6-digit authenticator code or a single-use recovery code.");
+        return;
+      }
+
+      if (!("access_token" in issued)) {
+        setPassword("");
+        setRecoveryPanel("verify");
+        setStatusMessage("message" in issued ? issued.message : "Verification required.");
+        return;
+      }
+
       const verifiedUser = await fetchCurrentUser();
       const orgs = await fetchMyOrganizations().catch(() => []);
       setAuthenticatedContext(verifiedUser, orgs);
@@ -204,6 +247,88 @@ export default function LoginPage() {
       } else {
         setErrorMessage("Authentication failed due to an unexpected error.");
       }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleMfaSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!mfaChallengeToken || !mfaCode.trim()) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setIsSubmitting(true);
+    try {
+      const issued = await verifyMfaChallenge(mfaChallengeToken, mfaCode.trim());
+      const verifiedUser = await fetchCurrentUser();
+      const orgs = await fetchMyOrganizations().catch(() => []);
+      setAuthenticatedContext(verifiedUser, orgs);
+      setSession({
+        user: verifiedUser,
+        organizations: orgs,
+        expiresInSeconds: issued.expires_in,
+      });
+      setMfaChallengeToken(null);
+      setMfaCode("");
+      setStatusMessage("Two-factor authentication verified and session established.");
+    } catch (err) {
+      setErrorMessage(
+        err instanceof ApiRequestError
+          ? err.message
+          : "Two-factor authentication verification failed.",
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRequestRecoveryOrVerify = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!recoveryEmail.trim()) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setIsSubmitting(true);
+    try {
+      const res =
+        recoveryPanel === "reset"
+          ? await requestPasswordReset(recoveryEmail.trim().toLowerCase())
+          : await requestEmailVerification(recoveryEmail.trim().toLowerCase());
+      setStatusMessage(res.message);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof ApiRequestError ? err.message : "Could not process request.",
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleConfirmRecoveryOrVerify = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!recoveryToken.trim()) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setIsSubmitting(true);
+    try {
+      if (recoveryPanel === "reset") {
+        const res = await confirmPasswordReset(recoveryToken.trim(), recoveryNewPassword);
+        setRecoveryToken("");
+        setRecoveryNewPassword("");
+        setRecoveryPanel("none");
+        resetClientAuthState();
+        setAuthenticatedContext(null);
+        setSession(null);
+        setStatusMessage(res.message);
+      } else {
+        const res = await confirmEmailVerification(recoveryToken.trim());
+        setRecoveryToken("");
+        setRecoveryPanel("none");
+        setStatusMessage(res.message);
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof ApiRequestError ? err.message : "Invalid or expired security token.",
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -564,6 +689,126 @@ export default function LoginPage() {
                   )}
                 </button>
               </form>
+              {mfaChallengeToken && (
+                <form
+                  onSubmit={handleMfaSubmit}
+                  className="mt-4 space-y-3 rounded-lg border border-blue-200 bg-blue-50/70 p-4"
+                >
+                  <label htmlFor="mfa-code" className="block text-xs font-semibold text-blue-900">
+                    Two-Factor Verification Code (TOTP or Recovery Code)
+                  </label>
+                  <input
+                    id="mfa-code"
+                    name="mfa_code"
+                    type="text"
+                    autoComplete="one-time-code"
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    disabled={isSubmitting}
+                    placeholder="123456 or ABCD-EFGH"
+                    className="w-full rounded-lg border border-blue-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      type="submit"
+                      disabled={isSubmitting || !mfaCode.trim()}
+                      className="flex-1 rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:bg-blue-400"
+                    >
+                      Verify Second Factor
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMfaChallengeToken(null);
+                        setMfaCode("");
+                      }}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+              <div className="mt-4 flex items-center justify-between text-xs">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRecoveryPanel((prev) => (prev === "reset" ? "none" : "reset"))
+                  }
+                  className="font-medium text-blue-600 hover:underline"
+                >
+                  {recoveryPanel === "reset" ? "Hide Password Recovery" : "Forgot password?"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRecoveryPanel((prev) => (prev === "verify" ? "none" : "verify"))
+                  }
+                  className="font-medium text-teal-700 hover:underline"
+                >
+                  {recoveryPanel === "verify" ? "Hide Verification" : "Verify account email"}
+                </button>
+              </div>
+              {recoveryPanel !== "none" && (
+                <div className="mt-4 space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs">
+                  <p className="font-semibold text-slate-900">
+                    {recoveryPanel === "reset"
+                      ? "Password Recovery"
+                      : "Email Address Verification"}
+                  </p>
+                  <form onSubmit={handleRequestRecoveryOrVerify} className="flex gap-2">
+                    <input
+                      type="email"
+                      value={recoveryEmail}
+                      onChange={(e) => setRecoveryEmail(e.target.value)}
+                      placeholder="Account email address"
+                      className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSubmitting || !recoveryEmail.trim()}
+                      className="rounded-lg bg-slate-800 px-3 py-1.5 font-medium text-white hover:bg-slate-900 disabled:opacity-60"
+                    >
+                      Send Token
+                    </button>
+                  </form>
+                  <form onSubmit={handleConfirmRecoveryOrVerify} className="space-y-2 border-t border-slate-200 pt-2.5">
+                    <input
+                      type="text"
+                      value={recoveryToken}
+                      onChange={(e) => setRecoveryToken(e.target.value)}
+                      placeholder={
+                        recoveryPanel === "reset"
+                          ? "Paste single-use password reset token"
+                          : "Paste single-use email verification token"
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900"
+                    />
+                    {recoveryPanel === "reset" && (
+                      <input
+                        type="password"
+                        value={recoveryNewPassword}
+                        onChange={(e) => setRecoveryNewPassword(e.target.value)}
+                        placeholder="New password (12+ chars, upper/lower/digit)"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900"
+                      />
+                    )}
+                    <button
+                      type="submit"
+                      disabled={
+                        isSubmitting ||
+                        !recoveryToken.trim() ||
+                        (recoveryPanel === "reset" && !recoveryNewPassword)
+                      }
+                      className="w-full rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-700 disabled:opacity-60"
+                    >
+                      {recoveryPanel === "reset"
+                        ? "Confirm Password Reset"
+                        : "Confirm Email Verification"}
+                    </button>
+                  </form>
+                </div>
+              )}
             </>
           )}
 
