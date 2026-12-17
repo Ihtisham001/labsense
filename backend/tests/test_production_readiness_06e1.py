@@ -49,6 +49,7 @@ def _valid_prod_kwargs(**overrides: Any) -> dict[str, Any]:
         "celery_broker_url": "rediss://:RedisStrongAuth!99@redis.internal:6380/0",
         "celery_task_always_eager": False,
         "document_storage_backend": "s3_compatible",
+        "document_storage_dir": "/var/lib/labsense/private_documents",
         "document_storage_bucket": "labsense-prod-documents",
         "document_storage_endpoint_url": "https://s3.ap-south-1.amazonaws.com",
         "document_storage_use_iam_role": True,
