@@ -1,8 +1,11 @@
 import type {
   AcceptInvitationPayload,
   AcceptInvitationResponse,
+  AccountSecurityMessageResponse,
+  ActiveSessionListResponse,
   ApiErrorDetail,
   ApiErrorEnvelope,
+  AuthLoginResult,
   AuthSessionResponse,
   AuthUser,
   BackendHealthStatus,
@@ -19,14 +22,20 @@ import type {
   MedicalDocumentArchiveResponse,
   MedicalDocumentListResponse,
   MedicalDocumentRecord,
+  MfaEnrollConfirmResponse,
+  MfaEnrollStartResponse,
+  MfaStatusResponse,
   PatientInvitation,
   PatientProfile,
   PatientProfileUpdatePayload,
+  RevokeSessionsResponse,
+  SystemInfoStatus,
   UserOrganization,
 } from "@/types/labsense";
 
+const rawApiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL;
 const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000";
+  rawApiBaseUrl !== undefined ? rawApiBaseUrl.replace(/\/$/, "") : "http://localhost:8000";
 
 const API_V1_PREFIX = "/api/v1";
 const CSRF_COOKIE_NAME = "labsense_csrf_token";
@@ -169,6 +178,17 @@ export async function fetchBackendHealth(signal?: AbortSignal): Promise<BackendH
   }
 }
 
+export async function fetchSystemInfo(signal?: AbortSignal): Promise<SystemInfoStatus | null> {
+  try {
+    return await requestJson<SystemInfoStatus>(`${API_V1_PREFIX}/system/info`, {
+      method: "GET",
+      signal,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchCsrfState(signal?: AbortSignal): Promise<CsrfTokenResponse> {
   const data = await requestJson<CsrfTokenResponse>(`${API_V1_PREFIX}/auth/csrf`, {
     method: "GET",
@@ -192,27 +212,184 @@ export async function loginWithPassword(
   email: string,
   password: string,
   signal?: AbortSignal,
-): Promise<AuthSessionResponse> {
-  const session = await requestJson<AuthSessionResponse>(`${API_V1_PREFIX}/auth/login`, {
+): Promise<AuthLoginResult> {
+  const result = await requestJson<AuthLoginResult>(`${API_V1_PREFIX}/auth/login`, {
     method: "POST",
     body: JSON.stringify({ email, password }),
+    signal,
+  });
+  if ("access_token" in result) {
+    storeSessionTokensInMemory(result);
+  }
+  return result;
+}
+
+export async function verifyMfaChallenge(
+  mfaChallengeToken: string,
+  code: string,
+  signal?: AbortSignal,
+): Promise<AuthSessionResponse> {
+  const session = await requestJson<AuthSessionResponse>(`${API_V1_PREFIX}/auth/mfa/challenge`, {
+    method: "POST",
+    body: JSON.stringify({ mfa_challenge_token: mfaChallengeToken, code }),
     signal,
   });
   storeSessionTokensInMemory(session);
   return session;
 }
 
+export async function fetchMfaStatus(signal?: AbortSignal): Promise<MfaStatusResponse> {
+  return requestWithAuth<MfaStatusResponse>(`${API_V1_PREFIX}/auth/mfa/status`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function startMfaEnrollment(
+  currentPassword?: string,
+  signal?: AbortSignal,
+): Promise<MfaEnrollStartResponse> {
+  return requestWithAuth<MfaEnrollStartResponse>(`${API_V1_PREFIX}/auth/mfa/enroll`, {
+    method: "POST",
+    ...(currentPassword ? { body: JSON.stringify({ current_password: currentPassword }) } : {}),
+    signal,
+  });
+}
+
+export async function confirmMfaEnrollment(
+  code: string,
+  currentPassword?: string,
+  signal?: AbortSignal,
+): Promise<MfaEnrollConfirmResponse> {
+  return requestWithAuth<MfaEnrollConfirmResponse>(`${API_V1_PREFIX}/auth/mfa/enroll/confirm`, {
+    method: "POST",
+    body: JSON.stringify({
+      code,
+      ...(currentPassword ? { current_password: currentPassword } : {}),
+    }),
+    signal,
+  });
+}
+
+export async function disableMfaAccount(
+  currentPassword: string,
+  code: string,
+  signal?: AbortSignal,
+): Promise<MfaStatusResponse> {
+  return requestWithAuth<MfaStatusResponse>(`${API_V1_PREFIX}/auth/mfa/disable`, {
+    method: "POST",
+    body: JSON.stringify({ current_password: currentPassword, code }),
+    signal,
+  });
+}
+
+export async function regenerateMfaRecoveryCodes(
+  currentPassword: string,
+  code: string,
+  signal?: AbortSignal,
+): Promise<MfaEnrollConfirmResponse> {
+  return requestWithAuth<MfaEnrollConfirmResponse>(
+    `${API_V1_PREFIX}/auth/mfa/recovery-codes/regenerate`,
+    {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, code }),
+      signal,
+    },
+  );
+}
+
+export async function fetchActiveSessions(
+  signal?: AbortSignal,
+): Promise<ActiveSessionListResponse> {
+  return requestWithAuth<ActiveSessionListResponse>(`${API_V1_PREFIX}/auth/sessions`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function revokeOtherSessions(
+  signal?: AbortSignal,
+): Promise<RevokeSessionsResponse> {
+  return requestWithAuth<RevokeSessionsResponse>(`${API_V1_PREFIX}/auth/sessions/revoke-others`, {
+    method: "POST",
+    signal,
+  });
+}
+
+export async function revokeSessionById(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<RevokeSessionsResponse> {
+  return requestWithAuth<RevokeSessionsResponse>(
+    `${API_V1_PREFIX}/auth/sessions/${encodeURIComponent(sessionId)}/revoke`,
+    {
+      method: "POST",
+      signal,
+    },
+  );
+}
+
+export async function requestEmailVerification(
+  email?: string,
+  signal?: AbortSignal,
+): Promise<{ message: string }> {
+  return requestJson<{ message: string }>(`${API_V1_PREFIX}/auth/email-verification/request`, {
+    method: "POST",
+    body: JSON.stringify(email ? { email } : {}),
+    signal,
+  });
+}
+
+export async function confirmEmailVerification(
+  token: string,
+  signal?: AbortSignal,
+): Promise<{ message: string }> {
+  return requestJson<{ message: string }>(`${API_V1_PREFIX}/auth/email-verification/confirm`, {
+    method: "POST",
+    body: JSON.stringify({ token }),
+    signal,
+  });
+}
+
+export async function requestPasswordReset(
+  email: string,
+  signal?: AbortSignal,
+): Promise<{ message: string }> {
+  return requestJson<{ message: string }>(`${API_V1_PREFIX}/auth/password-reset/request`, {
+    method: "POST",
+    body: JSON.stringify({ email }),
+    signal,
+  });
+}
+
+export async function confirmPasswordReset(
+  token: string,
+  newPassword: string,
+  signal?: AbortSignal,
+): Promise<{ message: string }> {
+  return requestJson<{ message: string }>(`${API_V1_PREFIX}/auth/password-reset/confirm`, {
+    method: "POST",
+    body: JSON.stringify({ token, new_password: newPassword }),
+    signal,
+  });
+}
+
 export async function registerAccount(
   payload: { email: string; full_name: string; password: string },
   signal?: AbortSignal,
-): Promise<AuthSessionResponse> {
-  const session = await requestJson<AuthSessionResponse>(`${API_V1_PREFIX}/auth/register`, {
-    method: "POST",
-    body: JSON.stringify(payload),
-    signal,
-  });
-  storeSessionTokensInMemory(session);
-  return session;
+): Promise<AuthSessionResponse | AccountSecurityMessageResponse> {
+  const result = await requestJson<AuthSessionResponse | AccountSecurityMessageResponse>(
+    `${API_V1_PREFIX}/auth/register`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+  );
+  if ("access_token" in result) {
+    storeSessionTokensInMemory(result);
+  }
+  return result;
 }
 
 export async function refreshAuthSession(signal?: AbortSignal): Promise<AuthSessionResponse> {
@@ -1130,5 +1307,471 @@ export async function downloadGeneratedReportBlob(
     `labsense-report-${reportId}.pdf`,
     organizationId,
     signal,
+  );
+}
+
+export async function generateMyAiSummary(
+  payload: import("@/types/labsense").GenerateAiSummaryPayload,
+  organizationId?: string | null,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").AiSummaryRecord> {
+  return requestWithAuth<import("@/types/labsense").AiSummaryRecord>(
+    `${API_V1_PREFIX}/ai-summaries/patients/me`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function generatePatientAiSummary(
+  patientId: string,
+  payload: import("@/types/labsense").GenerateAiSummaryPayload,
+  organizationId?: string | null,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").AiSummaryRecord> {
+  return requestWithAuth<import("@/types/labsense").AiSummaryRecord>(
+    `${API_V1_PREFIX}/ai-summaries/patients/${patientId}`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function listMyAiSummaries(
+  options?: { offset?: number; limit?: number; organizationId?: string | null },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").AiSummaryListResponse> {
+  const query = buildAnalyticsQuery({ offset: options?.offset, limit: options?.limit });
+  return requestWithAuth<import("@/types/labsense").AiSummaryListResponse>(
+    `${API_V1_PREFIX}/ai-summaries/patients/me${query}`,
+    { method: "GET", signal },
+    options?.organizationId,
+  );
+}
+
+export async function listPatientAiSummaries(
+  patientId: string,
+  options?: { offset?: number; limit?: number; organizationId?: string | null },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").AiSummaryListResponse> {
+  const query = buildAnalyticsQuery({ offset: options?.offset, limit: options?.limit });
+  return requestWithAuth<import("@/types/labsense").AiSummaryListResponse>(
+    `${API_V1_PREFIX}/ai-summaries/patients/${patientId}${query}`,
+    { method: "GET", signal },
+    options?.organizationId,
+  );
+}
+
+export async function deleteAiSummary(
+  summaryId: string,
+  organizationId?: string | null,
+  signal?: AbortSignal,
+): Promise<void> {
+  await requestWithAuth<void>(
+    `${API_V1_PREFIX}/ai-summaries/${summaryId}`,
+    { method: "DELETE", signal },
+    organizationId,
+  );
+}
+
+function buildFhirBundleQuery(options?: {
+  bundleType?: string;
+  startDate?: string;
+  endDate?: string;
+  includeDocuments?: boolean;
+  includeConsents?: boolean;
+}): string {
+  const params = new URLSearchParams();
+  if (options?.bundleType) {
+    params.set("bundle_type", options.bundleType);
+  }
+  if (options?.startDate) {
+    params.set("start_date", options.startDate);
+  }
+  if (options?.endDate) {
+    params.set("end_date", options.endDate);
+  }
+  if (typeof options?.includeDocuments === "boolean") {
+    params.set("include_documents", String(options.includeDocuments));
+  }
+  if (typeof options?.includeConsents === "boolean") {
+    params.set("include_consents", String(options.includeConsents));
+  }
+  const str = params.toString();
+  return str ? `?${str}` : "";
+}
+
+export async function fetchFhirCapabilities(
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").FhirCapabilitiesRecord> {
+  return requestWithAuth<import("@/types/labsense").FhirCapabilitiesRecord>(
+    `${API_V1_PREFIX}/fhir/capabilities`,
+    { method: "GET", signal },
+  );
+}
+
+export async function fetchMyFhirBundle(
+  options?: {
+    bundleType?: string;
+    startDate?: string;
+    endDate?: string;
+    includeDocuments?: boolean;
+    includeConsents?: boolean;
+    organizationId?: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").FhirExportEnvelopeRecord> {
+  const query = buildFhirBundleQuery(options);
+  return requestWithAuth<import("@/types/labsense").FhirExportEnvelopeRecord>(
+    `${API_V1_PREFIX}/fhir/patients/me/bundle${query}`,
+    { method: "GET", signal },
+    options?.organizationId,
+  );
+}
+
+export async function fetchPatientFhirBundle(
+  patientId: string,
+  options?: {
+    bundleType?: string;
+    startDate?: string;
+    endDate?: string;
+    includeDocuments?: boolean;
+    includeConsents?: boolean;
+    organizationId?: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").FhirExportEnvelopeRecord> {
+  const query = buildFhirBundleQuery(options);
+  return requestWithAuth<import("@/types/labsense").FhirExportEnvelopeRecord>(
+    `${API_V1_PREFIX}/fhir/patients/${patientId}/bundle${query}`,
+    { method: "GET", signal },
+    options?.organizationId,
+  );
+}
+
+export async function fetchFhirSingleResource(
+  pathSegment: string,
+  organizationId?: string | null,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").FhirExportEnvelopeRecord> {
+  return requestWithAuth<import("@/types/labsense").FhirExportEnvelopeRecord>(
+    `${API_V1_PREFIX}/fhir/${pathSegment}`,
+    { method: "GET", signal },
+    organizationId,
+  );
+}
+
+export async function validateFhirResource(
+  payload: import("@/types/labsense").FhirValidatePayload,
+  organizationId?: string | null,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").FhirValidationRecord> {
+  return requestWithAuth<import("@/types/labsense").FhirValidationRecord>(
+    `${API_V1_PREFIX}/fhir/validate`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function listMyFhirExports(
+  options?: { offset?: number; limit?: number; organizationId?: string | null },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").FhirExportHistoryResponse> {
+  const query = buildAnalyticsQuery({ offset: options?.offset, limit: options?.limit });
+  return requestWithAuth<import("@/types/labsense").FhirExportHistoryResponse>(
+    `${API_V1_PREFIX}/fhir/patients/me/exports${query}`,
+    { method: "GET", signal },
+    options?.organizationId,
+  );
+}
+
+export async function listPatientFhirExports(
+  patientId: string,
+  options?: { offset?: number; limit?: number; organizationId?: string | null },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").FhirExportHistoryResponse> {
+  const query = buildAnalyticsQuery({ offset: options?.offset, limit: options?.limit });
+  return requestWithAuth<import("@/types/labsense").FhirExportHistoryResponse>(
+    `${API_V1_PREFIX}/fhir/patients/${patientId}/exports${query}`,
+    { method: "GET", signal },
+    options?.organizationId,
+  );
+}
+
+export async function listOrganizationIntegrations(
+  organizationId: string,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").ExternalIntegrationListResponse> {
+  return requestWithAuth<import("@/types/labsense").ExternalIntegrationListResponse>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations`,
+    { method: "GET", signal },
+    organizationId,
+  );
+}
+
+export async function createOrganizationIntegration(
+  organizationId: string,
+  payload: import("@/types/labsense").CreateExternalIntegrationPayload,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").ExternalIntegrationRecord> {
+  return requestWithAuth<import("@/types/labsense").ExternalIntegrationRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function discoverOrganizationIntegration(
+  organizationId: string,
+  integrationId: string,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").ExternalIntegrationRecord> {
+  return requestWithAuth<import("@/types/labsense").ExternalIntegrationRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations/${integrationId}/discover`,
+    { method: "POST", signal },
+    organizationId,
+  );
+}
+
+export async function initiateSmartAuthorize(
+  organizationId: string,
+  integrationId: string,
+  payload?: { redirect_uri?: string | null; scopes?: string | null },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").SmartAuthorizeResponseRecord> {
+  return requestWithAuth<import("@/types/labsense").SmartAuthorizeResponseRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations/${integrationId}/smart/authorize`,
+    { method: "POST", body: JSON.stringify(payload ?? {}), signal },
+    organizationId,
+  );
+}
+
+export async function completeSmartCallback(
+  organizationId: string,
+  integrationId: string,
+  payload: { code: string; state: string },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").ExternalIntegrationRecord> {
+  return requestWithAuth<import("@/types/labsense").ExternalIntegrationRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations/${integrationId}/smart/callback`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function refreshIntegrationToken(
+  organizationId: string,
+  integrationId: string,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").ExternalIntegrationRecord> {
+  return requestWithAuth<import("@/types/labsense").ExternalIntegrationRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations/${integrationId}/smart/refresh`,
+    { method: "POST", signal },
+    organizationId,
+  );
+}
+
+export async function revokeIntegrationToken(
+  organizationId: string,
+  integrationId: string,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").ExternalIntegrationRecord> {
+  return requestWithAuth<import("@/types/labsense").ExternalIntegrationRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations/${integrationId}/smart/revoke`,
+    { method: "POST", signal },
+    organizationId,
+  );
+}
+
+export async function queueOutboundFhirTransfer(
+  organizationId: string,
+  integrationId: string,
+  patientId: string,
+  payload: import("@/types/labsense").OutboundTransferCreatePayload,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").OutboundTransferJobRecord> {
+  return requestWithAuth<import("@/types/labsense").OutboundTransferJobRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations/${integrationId}/patients/${patientId}/transfers`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function listIntegrationTransfers(
+  organizationId: string,
+  options?: { integrationId?: string | null; offset?: number; limit?: number },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").OutboundTransferListResponse> {
+  const query = buildAnalyticsQuery({ offset: options?.offset, limit: options?.limit });
+  const basePath = options?.integrationId
+    ? `${API_V1_PREFIX}/organizations/${organizationId}/integrations/${options.integrationId}/transfers`
+    : `${API_V1_PREFIX}/organizations/${organizationId}/integrations/transfers`;
+  return requestWithAuth<import("@/types/labsense").OutboundTransferListResponse>(
+    `${basePath}${query}`,
+    { method: "GET", signal },
+    organizationId,
+  );
+}
+
+export async function configureInboundIntegration(
+  organizationId: string,
+  integrationId: string,
+  payload: { enabled: boolean; rotate_signing_secret?: boolean },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundIntegrationConfigRecord> {
+  return requestWithAuth<import("@/types/labsense").InboundIntegrationConfigRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations/${integrationId}/inbound/configure`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function submitInboundFhirPayload(
+  organizationId: string,
+  integrationId: string,
+  payload: Record<string, unknown>,
+  idempotencyKey?: string,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundJobRecord> {
+  const headers: Record<string, string> = {};
+  if (idempotencyKey?.trim()) {
+    headers["Idempotency-Key"] = idempotencyKey.trim();
+  }
+  return requestWithAuth<import("@/types/labsense").InboundJobRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/integrations/${integrationId}/inbound`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    },
+    organizationId,
+  );
+}
+
+export async function listInboundJobs(
+  organizationId: string,
+  options?: { status?: string; offset?: number; limit?: number },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundJobListResponse> {
+  const params = new URLSearchParams();
+  if (options?.status) {
+    params.set("status", options.status);
+  }
+  if (typeof options?.offset === "number") {
+    params.set("offset", String(options.offset));
+  }
+  if (typeof options?.limit === "number") {
+    params.set("limit", String(options.limit));
+  }
+  const suffix = params.toString() ? `?${params.toString()}` : "";
+  return requestWithAuth<import("@/types/labsense").InboundJobListResponse>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/inbound-fhir/jobs${suffix}`,
+    { method: "GET", signal },
+    organizationId,
+  );
+}
+
+export async function listInboundQuarantineItems(
+  organizationId: string,
+  options?: {
+    reviewStatus?: string;
+    resourceType?: string;
+    offset?: number;
+    limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundQuarantineItemListResponse> {
+  const params = new URLSearchParams();
+  if (options?.reviewStatus) {
+    params.set("review_status", options.reviewStatus);
+  }
+  if (options?.resourceType) {
+    params.set("resource_type", options.resourceType);
+  }
+  if (typeof options?.offset === "number") {
+    params.set("offset", String(options.offset));
+  }
+  if (typeof options?.limit === "number") {
+    params.set("limit", String(options.limit));
+  }
+  const suffix = params.toString() ? `?${params.toString()}` : "";
+  return requestWithAuth<import("@/types/labsense").InboundQuarantineItemListResponse>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/inbound-fhir/items${suffix}`,
+    { method: "GET", signal },
+    organizationId,
+  );
+}
+
+export async function getInboundQuarantineItemDetail(
+  organizationId: string,
+  itemId: string,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundQuarantineItemDetailRecord> {
+  return requestWithAuth<import("@/types/labsense").InboundQuarantineItemDetailRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/inbound-fhir/items/${itemId}`,
+    { method: "GET", signal },
+    organizationId,
+  );
+}
+
+export async function matchInboundItemPatient(
+  organizationId: string,
+  itemId: string,
+  payload: { patient_id: string; notes?: string },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundQuarantineItemRecord> {
+  return requestWithAuth<import("@/types/labsense").InboundQuarantineItemRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/inbound-fhir/items/${itemId}/match-patient`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function approveInboundItem(
+  organizationId: string,
+  itemId: string,
+  payload?: { notes?: string; override_parameter_id?: string | null },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundQuarantineItemRecord> {
+  return requestWithAuth<import("@/types/labsense").InboundQuarantineItemRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/inbound-fhir/items/${itemId}/approve`,
+    { method: "POST", body: JSON.stringify(payload ?? {}), signal },
+    organizationId,
+  );
+}
+
+export async function rejectInboundItem(
+  organizationId: string,
+  itemId: string,
+  payload: { rejection_reason?: string; notes?: string },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundQuarantineItemRecord> {
+  return requestWithAuth<import("@/types/labsense").InboundQuarantineItemRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/inbound-fhir/items/${itemId}/reject`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function requestInboundAdditionalReview(
+  organizationId: string,
+  itemId: string,
+  payload: { notes?: string },
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundQuarantineItemRecord> {
+  return requestWithAuth<import("@/types/labsense").InboundQuarantineItemRecord>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/inbound-fhir/items/${itemId}/request-review`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+    organizationId,
+  );
+}
+
+export async function recoverInboundJobs(
+  organizationId: string,
+  signal?: AbortSignal,
+): Promise<import("@/types/labsense").InboundRecoveryResponse> {
+  return requestWithAuth<import("@/types/labsense").InboundRecoveryResponse>(
+    `${API_V1_PREFIX}/organizations/${organizationId}/inbound-fhir/jobs/recover`,
+    { method: "POST", signal },
+    organizationId,
   );
 }

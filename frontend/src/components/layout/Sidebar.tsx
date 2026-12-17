@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity,
+  ArrowLeftRight,
   BookOpen,
   ChevronLeft,
   ChevronRight,
@@ -12,7 +13,9 @@ import {
   LayoutDashboard,
   LogIn,
   MailPlus,
+  Network,
   Settings,
+  ShieldAlert,
   UserCheck,
   Users,
   X,
@@ -27,6 +30,9 @@ export const NAV_ITEMS = [
   { href: "/records", label: "Medical Records", icon: FileText },
   { href: "/catalogue", label: "Test Catalogue", icon: BookOpen },
   { href: "/analytics", label: "Lab Analytics", icon: Activity },
+  { href: "/fhir", label: "FHIR Interop", icon: ArrowLeftRight },
+  { href: "/integrations", label: "Integrations", icon: Network },
+  { href: "/inbound", label: "Inbound Quarantine", icon: ShieldAlert },
   { href: "/settings", label: "Settings", icon: Settings },
 ] as const;
 
