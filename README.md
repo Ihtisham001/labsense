@@ -1,214 +1,298 @@
 # LabSense
 
-**Intelligent Patient Records & Laboratory Analytics Platform**
+**An intelligent patient records and laboratory analytics platform featuring OCR, longitudinal biomarker analysis, secure workflows, and HL7 FHIR interoperability.**
 
-> **Non-Diagnostic Notice:** LabSense is a healthcare information-management and laboratory analytics platform. It does **not** provide medical diagnoses or treatment recommendations. All data currently included in the application is **100% synthetic demonstration data**.
+[![LabSense CI & Staging Pipeline](https://github.com/Ihtisham001/labsense/actions/workflows/ci.yml/badge.svg)](https://github.com/Ihtisham001/labsense/actions/workflows/ci.yml)
+
+---
+
+## Project Overview
+
+LabSense unifies multi-tenant clinical document management, local optical character recognition (OCR) with mandatory human-in-the-loop verification, standardized laboratory test catalogues, longitudinal biomarker analytics, programmatic PDF reporting, and standards-based HL7 FHIR R4 interoperability in a single full-stack platform.
+
+The system is built around strict clinical safety and data-governance boundaries: unverified OCR candidates and externally received FHIR payloads are strictly isolated from confirmed patient records until reviewed and explicitly approved by an authorized clinician under active patient consent.
+
+### End-to-End Synthetic Workflow Demo
+
+![LabSense End-to-End Synthetic Workflow Demo](docs/assets/demo/labsense-workflow.gif)
+
+---
+
+## Application Screenshots
+
+All screenshots below are captured directly from a running local stack using **100% synthetic demonstration data** (`Northside Clinical Diagnostics`, synthetic patient `Jordan Taylor`, and synthetic clinician `Dr. Maya Lin`).
+
+### 1. Clinical Dashboard Overview
+
+![Dashboard Overview](docs/assets/screenshots/01-dashboard.png)
+
+### 2. Medical Records & Encrypted Private Storage
+
+![Medical Records Workspace](docs/assets/screenshots/02-patient-records.png)
+
+### 3. Local OCR Extraction & Clinician Verification
+
+![OCR Extraction and Human Review](docs/assets/screenshots/03-ocr-review.png)
+
+### 4. Longitudinal Biomarker Analytics & Reference Evaluation
+
+![Longitudinal Biomarker Analytics](docs/assets/screenshots/04-laboratory-analytics.png)
+
+### 5. HL7 FHIR R4 Interoperability & Bundle Validation
+
+![HL7 FHIR R4 Interoperability](docs/assets/screenshots/05-fhir-interoperability.png)
+
+### 6. Controlled Inbound FHIR R4 Quarantine & Clinical Review
+
+![Inbound FHIR Quarantine Workspace](docs/assets/screenshots/06-inbound-quarantine.png)
+
+---
+
+## Key Features
+
+- **Authentication, MFA & Least-Privilege Sessions:** Argon2id password hashing, in-memory short-lived JWT access tokens bound to revocable PostgreSQL sessions, `HttpOnly` refresh cookies with atomic `SELECT ... FOR UPDATE` rotation and replay detection, CSRF double-submit + Origin validation, TOTP multi-factor authentication with AES-256-GCM encrypted seeds (`AUTH_MFA_ENCRYPTION_KEY`) and single-use hashed recovery codes, email verification, and password recovery.
+- **Multi-Tenant Organizations & Explicit Patient Consent:** Tenant isolation across organizations (`DIAGNOSTIC_LAB`, `HOSPITAL`, `CLINIC`) and roles (`ORG_ADMIN`, `DOCTOR`, `LABORATORY_STAFF`, `VIEWER`), verified patient onboarding via channel-verified invitations, and a centralized 6-step clinical consent gate (`authorize_patient_clinical_access`) with endpoint-specific purpose allowlists and immediate revocation enforcement.
+- **Private Medical Document Ingestion:** Magic-byte validation (`PDF`, `JPEG`, `PNG`), SHA-256 digest calculation, organization quota enforcement, randomized opaque storage keys outside PostgreSQL (`LocalPrivateFilesystemStorage` for dev and SigV4 SSE-KMS `S3CompatibleStorage` for object storage), sandboxed in-browser previews, optional ClamAV scanning, retention controls, and legal holds.
+- **Durable OCR Pipeline with Mandatory Human Review:** Asynchronous background processing via Celery + Redis backed by a PostgreSQL transactional outbox (`FOR UPDATE SKIP LOCKED`), worker execution leases, stalled-job recovery, PyMuPDF embedded text extraction, and Pillow + Tesseract OCR fallback. Extracted laboratory candidates never promote automatically—clinicians can edit, map, approve, or reject individual measurements while preserving full conversion provenance.
+- **Canonical Test Catalogue & Unit Governance:** Pre-seeded 9-category clinical catalogue, canonical unit registry, analyte-specific unit conversion rules, ambiguous-label surfacing, and tenant-scoped laboratory reference intervals (`test_parameter_org_overrides`, `lab_reference_intervals`).
+- **Longitudinal Analytics, PDF Reports & Grounded AI Summaries:** Chronological biomarker series restricted to confirmed (`is_verified=true`) measurements, demographic- and unit-aware reference interval evaluation (withholding uncertain classifications), configurable mathematical screening heuristics, programmatic PyMuPDF longitudinal PDF reports, and provider-independent evidence-grounded AI educational summaries traced to verified `source_result_ids`.
+- **HL7 FHIR R4 Export, SMART OAuth & Inbound Quarantine:** Decoupled FHIR R4 (`4.0.1`) resource mapping (`Patient`, `Organization`, `Practitioner`, `DiagnosticReport`, `Observation`, `DocumentReference`, `Consent`, `Composition`, `Bundle`) validated with `fhir.resources.R4B` plus R4 invariants; organization integration registry with SSRF/DNS-rebinding protection and SMART App Launch OAuth 2.0 + PKCE (`S256`) + OIDC; and HMAC-SHA256 + single-use nonce authenticated inbound FHIR ingestion quarantined with AES-256-GCM encryption until clinician approval.
+
+---
 
 ## Technology Stack
 
-- **Frontend:** Next.js 16 (App Router), React 19, TypeScript (strict), Tailwind CSS v4, Framer Motion, Lucide React, Recharts, Vitest
-- **Backend:** Python 3.12+ (tested locally on 3.14 & CI on 3.12), FastAPI, Pydantic v2, SQLAlchemy 2.0, Alembic, Argon2id (`argon2-cffi`), PyJWT, Pytest, Ruff
-- **Database:** PostgreSQL 16
-- **Analytics Foundation:** Pandas, NumPy, Scikit-learn
-- **Infrastructure:** Docker, Docker Compose, GitHub Actions CI
+| Layer | Technologies |
+| --- | --- |
+| **Frontend** | Next.js 16 (App Router), React 19, TypeScript (strict), Tailwind CSS v4, Recharts, Lucide React, Framer Motion, Vitest, ESLint |
+| **Backend & API** | Python 3.12+ (CI on 3.12; local dev verified on 3.14), FastAPI, Pydantic v2, SQLAlchemy 2.0, Alembic (migrations `0001`–`0021`), Ruff, Pytest |
+| **Async & Scheduling** | Celery, Redis 7 (broker + Lua sliding-window rate limiter; zero PHI stored in Redis), PostgreSQL Transactional Outbox |
+| **OCR, PDF & Analytics** | PyMuPDF (`pymupdf`), Pillow, Tesseract OCR (`pytesseract`), Pandas, NumPy, Scikit-learn |
+| **Security & Crypto** | Argon2id (`argon2-cffi`), PyJWT, `cryptography` (AES-256-GCM & HKDF-SHA256), Authlib, ClamAV (`clamd` profile) |
+| **FHIR Interoperability** | `fhir.resources` (R4B), custom HL7 FHIR R4 (`4.0.1`) conformance rules, optional isolated HAPI FHIR R4 & SMART sandbox profiles |
+| **Infrastructure & CI** | PostgreSQL 16 (least-privilege `labsense_app` runtime role + immutable `audit_logs` trigger), Docker, Docker Compose, Nginx TLS overlay, GitHub Actions, Gitleaks, `pip-audit`, Trivy |
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart TB
+    User["Clinician / Patient / External EHR"] --> FE["Next.js 16 Frontend (TypeScript, Recharts)"]
+    User -->|"Signed HMAC-SHA256 + Nonce"| INB_EP["Inbound FHIR Quarantine API"]
+    FE -->|"Bearer JWT + HttpOnly Refresh / CSRF"| API["FastAPI Backend (/api/v1)"]
+    INB_EP --> API
+
+    subgraph Core["Security, Consent & Domain Services"]
+        AUTH["Auth, TOTP MFA & Session Guard"]
+        CONSENT["6-Step Tenant & Consent Gate"]
+        DOCS["Private Storage + Magic-Byte + ClamAV"]
+        ANALYTICS["Longitudinal Analytics, PyMuPDF Reports & Grounded AI"]
+        FHIR_MOD["HL7 FHIR R4 Mapper, Validator & SMART OAuth"]
+    end
+
+    API --> AUTH
+    API --> CONSENT
+    API --> DOCS
+    API --> ANALYTICS
+    API --> FHIR_MOD
+    API --> OUTBOX["PostgreSQL Transactional Outbox"]
+
+    subgraph Data["Data & Async Infrastructure"]
+        PG[("PostgreSQL 16\n(labsense_app role + immutable audit_logs)")]
+        REDIS[("Redis 7\n(Celery Broker & Rate Limits, zero PHI)")]
+        STORE[("Private Binary / S3 SSE-KMS Storage")]
+        WORKER["Celery Worker + Beat Scheduler\n(OCR, Inbound Quarantine, Retention)"]
+    end
+
+    AUTH --> PG
+    CONSENT --> PG
+    DOCS --> PG
+    DOCS --> STORE
+    ANALYTICS --> PG
+    ANALYTICS --> STORE
+    FHIR_MOD --> PG
+    OUTBOX --> PG
+    API --> REDIS
+    OUTBOX -->|"FOR UPDATE SKIP LOCKED relay"| REDIS
+    REDIS --> WORKER
+    WORKER -->|"Consent Re-Check + OCR (PyMuPDF / Tesseract)"| PG
+    WORKER --> STORE
+```
+
+---
 
 ## Repository Structure
 
 ```text
 LabSense/
-├── frontend/                  # Next.js TypeScript healthcare analytics & workflow UI
-├── backend/                   # FastAPI API, SQLAlchemy models, Alembic (0001–0021), Celery workers
-├── docs/                      # Architecture, schema, security, FHIR, DR & operations docs
-├── infrastructure/            # PostgreSQL init, Nginx TLS config, AWS IAM/KMS templates & SMART sandbox
-├── .github/workflows/         # GitHub Actions CI & manual staging verification workflow
-├── .env.example               # Local environment variable placeholders (no secrets)
-├── .env.staging.example       # Hardened staging environment placeholders (no secrets)
-├── .gitleaks.toml             # Repository secret-scanning configuration
-├── docker-compose.yml         # Local full-stack orchestration (Postgres, Redis, API, Celery, Next.js)
+├── frontend/                  # Next.js 16 clinical workflows, Recharts analytics & Vitest suite
+├── backend/                   # FastAPI API, SQLAlchemy models, Alembic (0001–0021), Celery & Pytest
+├── docs/
+│   ├── assets/
+│   │   ├── demo/              # Optimized workflow demonstration GIF
+│   │   └── screenshots/       # Verified 1440x900 high-DPI application screenshots
+│   ├── architecture.md        # Layered architecture & complete milestone implementation log
+│   ├── database-schema.md     # Relational schema, role separation & audit immutability
+│   ├── security-and-compliance.md # Threat model, MFA, crypto & retention policies
+│   ├── inbound-fhir-architecture.md # Controlled inbound FHIR R4 quarantine design
+│   ├── deployment-and-dr.md   # Backup, restore & operational disaster recovery runbook
+│   ├── staging-preparation-07a.md # Dependency pinning, IAM/KMS & TLS proxy hardening
+│   └── release-candidate-07c.md # Release candidate artifact manifest & validation notes
+├── infrastructure/            # PostgreSQL init, Nginx TLS config, IAM/KMS templates & SMART sandbox
+├── .github/workflows/ci.yml   # Lint, Gitleaks, PostgreSQL Pytest, Vitest, pip-audit, Trivy CI
+├── .env.example               # Local environment placeholder template (no real secrets)
+├── .env.staging.example       # Hardened staging environment placeholder template
+├── docker-compose.yml         # Full-stack Compose (Postgres, Redis, API, Celery Worker/Beat, UI)
 ├── docker-compose.staging.yml # Hardened staging Compose overlay
 └── docker-compose.staging-tls.yml # Reverse-proxy TLS overlay
 ```
 
-## Quick Start on macOS
+---
+
+## Installation & Local Setup
+
+### Prerequisites
+
+- **Docker Desktop / Docker Engine** with Docker Compose v2 (recommended full-stack path)
+- **Git** (`>= 2.30`)
+- *(Standalone local development only)* Python 3.12+, Node.js 22+, PostgreSQL 16, Redis 7, and Tesseract OCR (`brew install tesseract` on macOS or `apt-get install tesseract-ocr tesseract-ocr-eng` on Debian/Ubuntu)
 
 ### Option A: Docker Compose (Recommended Full Stack)
 
-1. Copy the environment template:
+1. **Clone the repository:**
+   ```bash
+   git clone https://github.com/Ihtisham001/labsense.git
+   cd labsense
+   ```
+
+2. **Configure environment variables from the example template:**
    ```bash
    cp .env.example .env
    ```
-2. Build and start PostgreSQL, FastAPI (runs `alembic upgrade head` automatically), and Next.js:
-   ```bash
-   docker compose up --build
+   Update the Redis/Celery host settings inside `.env` so containers talk to the Compose `redis` service rather than container-local `localhost`:
+   ```dotenv
+   RATE_LIMIT_BACKEND=redis
+   RATE_LIMIT_REDIS_URL=redis://redis:6379/0
+   OCR_PROCESSING_BACKEND=celery_redis
+   CELERY_BROKER_URL=redis://redis:6379/0
    ```
-3. Access the services:
-   - Frontend Dashboard: http://localhost:3000
-   - Backend Health Check: http://localhost:8000/health
-   - Backend API Docs (Swagger): http://localhost:8000/docs
+   > **Port conflict note:** Default host ports are `3000` (Frontend), `8000` (Backend API), and `5432` (PostgreSQL). If those ports are occupied on your machine, override `BACKEND_PORT` (and matching `NEXT_PUBLIC_API_BASE_URL`) and `POSTGRES_PORT` in `.env` before building.
 
-### Option B: Standalone Local Development (macOS)
+3. **Build and start all core services (`postgres`, `redis`, `backend`, `celery-worker`, `celery-beat`, `frontend`):**
+   ```bash
+   docker compose up -d --build
+   ```
+   The `backend` entrypoint automatically provisions the least-privilege `labsense_app` PostgreSQL role and runs `alembic upgrade head` (`0001` through `0021`) before starting Uvicorn.
 
-#### 1. Backend (FastAPI)
+4. **Verify service health and applied migrations:**
+   ```bash
+   curl -s http://localhost:8000/health
+   curl -s http://localhost:8000/ready
+   docker compose exec backend alembic current
+   docker compose exec celery-worker celery -A app.core.celery_app:celery_app inspect ping
+   ```
+
+5. **Open the application:**
+   - **Frontend Workspace:** `http://localhost:3000`
+   - **Backend Health / Readiness:** `http://localhost:8000/health` and `http://localhost:8000/ready`
+   - **Interactive OpenAPI Docs (development mode):** `http://localhost:8000/docs`
+
+*(Optional Compose profiles: `--profile security` for ClamAV, `--profile storage` for MinIO, `--profile smart-sandbox` for isolated HAPI FHIR R4 + SMART App Launch sandbox.)*
+
+### Option B: Standalone Local Development
+
+1. **Start infrastructure dependencies** (or point `.env` at local PostgreSQL 16 + Redis 7):
+   ```bash
+   cp .env.example .env
+   docker compose up -d postgres redis
+   ```
+
+2. **Backend (FastAPI + Alembic):**
+   ```bash
+   cd backend
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install --upgrade pip
+   pip install -r requirements.txt
+   python scripts/provision_db_runtime_role.py --admin-url-env DATABASE_URL --runtime-role labsense_app --password-env APP_DB_PASSWORD --allow-weak-dev-password
+   alembic upgrade head
+   uvicorn app.main:app --reload --port 8000
+   ```
+
+3. **Frontend (Next.js):**
+   ```bash
+   cd frontend
+   npm ci
+   npm run dev
+   ```
+
+---
+
+## Testing & Verification
+
+### Running Checks Locally
 
 ```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
-```
-
-> **Note:** If PostgreSQL is not running locally yet, `/health` gracefully reports `"status": "degraded"` and `"database": "unavailable"` without crashing the API. When PostgreSQL is running (e.g., `docker compose up -d postgres`), apply migrations with:
-> ```bash
-> alembic upgrade head
-> ```
-
-#### 2. Frontend (Next.js)
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Open http://localhost:3000 in your browser.
-
-## Authentication Foundation & Hardening (Milestone 02A / 02A.1)
-
-LabSense provides an Argon2id + JWT + `HttpOnly` cookie authentication foundation under `/api/v1/auth`:
-
-- `GET /api/v1/auth/csrf` — Sets/reads the double-submit `labsense_csrf_token` cookie and reports `has_refresh_cookie` for browser session restoration.
-- `POST /api/v1/auth/register` — Rate-limited; creates a least-privilege `patient` account with Argon2id hashing, stores the refresh token in an `HttpOnly` cookie (`labsense_refresh_token`), and returns a session-bound JWT access token.
-- `POST /api/v1/auth/login` — Rate-limited; verifies credentials with anti-enumeration dummy hashing, sets the `HttpOnly` refresh cookie + CSRF cookie, and returns an in-memory JWT access token.
-- `POST /api/v1/auth/refresh` — Rate-limited and CSRF/Origin-protected; atomically rotates the `HttpOnly` refresh cookie (`SELECT ... FOR UPDATE`), and revokes the entire token family + `auth_sessions` row if reuse is detected.
-- `POST /api/v1/auth/logout` — CSRF/Origin-protected; immediately revokes the `auth_sessions` record and entire refresh-token family, invalidating active JWT access tokens immediately and clearing cookies.
-- `GET /api/v1/auth/me` — Validates the Bearer JWT (`sid`, `sub`, signature, `exp`) and verifies the persistent `auth_sessions` row is active and unrevoked.
-
-Role-based access control (`ADMIN`, `LABORATORY_STAFF`, `DOCTOR`, `PATIENT`) is modeled in `app/models/user.py` and `app/api/deps.py` (`require_roles`). Patient-record consent enforcement is scheduled for Milestone 02B.
-
-Configure tokens, cookies, and rate limits via `.env` (see `.env.example`): `AUTH_JWT_SECRET`, `AUTH_JWT_ALGORITHM`, `AUTH_JWT_ISSUER`, `AUTH_JWT_AUDIENCE`, `AUTH_ACCESS_TOKEN_EXPIRE_MINUTES`, `AUTH_REFRESH_TOKEN_EXPIRE_DAYS`, `AUTH_COOKIE_SAMESITE`, `AUTH_COOKIE_SECURE`, `RATE_LIMIT_ENABLED`, `TRUST_PROXY_HEADERS`, and `AUTH_RATE_LIMIT_*`.
-
-## Multi-Tenant Organizations & Consent Enforcement (Milestone 02B)
-
-LabSense enforces tenant isolation and explicit patient consent across organizations (`DIAGNOSTIC_LAB`, `HOSPITAL`, `CLINIC`):
-
-- `POST /api/v1/organizations` — Create a tenant organization (`ADMIN` only; assigns creator `ORG_ADMIN` membership).
-- `GET /api/v1/organizations` — List active organizations where the authenticated user holds active membership.
-- `GET /api/v1/organizations/{organization_id}` — Fetch tenant metadata (requires active membership).
-- `POST /api/v1/organizations/{organization_id}/members` & `GET /api/v1/organizations/{organization_id}/members` — Manage organization-scoped memberships (`ORG_ADMIN`, `DOCTOR`, `LABORATORY_STAFF`, `VIEWER`; requires `ORG_ADMIN`).
-- `POST /api/v1/organizations/{organization_id}/patients` — Fails closed (`403 patient_identity_verification_required`) on raw UUID linking until verified patient onboarding is implemented.
-- `GET /api/v1/organizations/{organization_id}/patients/{patient_id}/authorized-summary` — Enforces all 6 authorization checks (authentication, active membership, org role, patient-org link, active consent, permitted operation).
-- `POST /api/v1/patients/{patient_id}/consents`, `GET /api/v1/patients/{patient_id}/consents`, `POST /api/v1/consents/{consent_id}/revoke` — Patient-only consent grant/revocation (representative delegation explicitly rejected until supported), tenant-scoped status inspection, expiration enforcement, and immediate revocation.
-
-## Patient Onboarding & Profile Management (Milestone 03A)
-
-- **Registration & Profile Ownership:** `POST /api/v1/auth/register` creates a single `Patient` profile linked to the `PATIENT` user (`GET /api/v1/patients/me`, `PUT /api/v1/patients/me`). Logins never create duplicate profiles.
-- **Consent-Enforced Clinical Profile Read:** `GET /api/v1/patients/{patient_id}` requires owning-patient identity or full organization membership, role, `patient_organizations` link, and active `PatientConsent` via `authorize_patient_clinical_access`.
-- **Channel-Verified Patient Invitations:**
-  - `POST /api/v1/organizations/{organization_id}/patient-invitations` & `GET /api/v1/organizations/{organization_id}/patient-invitations`
-  - `POST /api/v1/patient-invitations/accept` (requires authenticated `PATIENT` + single-use token + channel verification code + verified recipient email/phone match; never grants clinical consent automatically)
-  - `POST /api/v1/patient-invitations/{invitation_id}/revoke`
-- **Production Delivery Requirement:** Development uses an isolated in-memory `LocalDevMailboxDeliveryProvider` (never returning tokens in production responses or logging tokens). Staging/production fail closed (`503 delivery_provider_not_configured`) until a real SMTP/SES/SMS verification provider is configured.
-
-## Secure Medical Document Management (Milestone 03B)
-
-- **Supported Categories & Formats:** Supports `laboratory_report`, `blood_test_report`, `radiology_report`, `prescription`, `discharge_summary`, `medical_history`, and `other` across strict magic-byte validated `PDF`, `JPEG`, and `PNG` uploads (OCR and lab extraction intentionally excluded in 03B).
-- **Private Storage & Verification:** `app/core/file_validation.py` verifies magic bytes (`%PDF-`, JPEG `\xff\xd8\xff`, PNG `\x89PNG\r\n\x1a\n`), rejects empty/oversized/executable/HTML/SVG/mismatched uploads, sanitizes filenames, and computes SHA-256 digests. `app/core/storage.py` stores binaries outside PostgreSQL and web-accessible directories using randomized opaque keys (`0700`/`0600` permissions) in `LocalPrivateFilesystemStorage` for dev/test and fails closed (`503 document_storage_unconfigured`) in staging/production until encrypted S3-compatible object storage is wired.
-- **Endpoints & Access Control:**
-  - `POST /api/v1/organizations/{organization_id}/patients/{patient_id}/documents` (rate-limited per actor/IP via `DOCUMENT_UPLOAD_RATE_LIMIT_*` and quota-enforced per organization via `DOCUMENT_ORG_MAX_*`)
-  - `GET /api/v1/organizations/{organization_id}/patients/{patient_id}/documents`
-  - `GET /api/v1/patients/me/documents`
-  - `GET /api/v1/documents/{document_id}` (sanitized metadata; never exposes storage keys)
-  - `GET /api/v1/documents/{document_id}/preview` (streams with `X-Frame-Options: DENY`, `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`, and strict `Content-Security-Policy: default-src 'none'; sandbox; script-src 'none'; object-src 'none'; frame-ancestors 'none'`)
-  - `GET /api/v1/documents/{document_id}/download` (streams with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store, private`, and `Content-Security-Policy: default-src 'none'; sandbox`)
-  - `DELETE /api/v1/documents/{document_id}` (soft-delete/archival only; audit trail preserved)
-- **File Security Limitations:** Magic-byte and MIME checks verify structural headers only and are **not** malware scanning. Uploaded PDFs and images remain untrusted input rendered inside restrictive sandboxes; production deployments must integrate dedicated malware/AV scanning and distributed Redis-backed rate limiting before clinical exposure.
-- **Frontend `/records`:** Provides authenticated drag-and-drop upload with client-side checks & progress bar, patient/organization document listing, sandboxed `<iframe sandbox="">` PDF preview / image preview with deterministic `URL.revokeObjectURL` cleanup, attachment download, archival, and integrated **OCR Laboratory Extraction & Human Review**, clearly separated from the synthetic demonstration metadata table.
-
-## OCR Laboratory Extraction & Human Verification (Milestone 04A / 04A.1 / 04A.2)
-
-- **Local OCR Pipeline:** Extracts embedded text from PDFs via **PyMuPDF (`fitz`)** first; falls back per page to rasterized image preprocessing (**Pillow**) and local **Tesseract OCR (`pytesseract`)** for scanned PDFs and JPEG/PNG uploads. Never calls external AI/cloud APIs.
-- **Asynchronous Processing & Worker Consent Guard:** `app/core/processing_queue.py` provides `DocumentProcessingDispatcher` (`celery_redis` for Docker/distributed workers, `local_thread_pool` for standalone local dev/testing, and `celery_unconfigured` failing closed when unconfigured in staging/prod). Celery payloads carry only opaque `job_id` UUIDs (`task_ignore_result=True`), leaving PostgreSQL as the authoritative state store. The worker persists `purpose` and re-verifies user activity, active org membership, patient-org association, and active patient consent before opening bytes and before writing extracted text or candidates.
-- **Human-in-the-Loop & Lifecycle Preservation:** Deterministic candidate extraction (`app/core/lab_parser.py`) never automatically creates confirmed laboratory results, never invents units or reference ranges, never converts units, and never emits diagnostic guidance. `force_reprocess=true` preserves all existing `pending`, clinician-`edited`, `approved`, and `rejected` candidates without overwriting or duplicating rows. Explicit approval supports multiple distinct `LaboratoryReport` records per multi-section document via optional `report_code` / `report_id`.
-- **Evaluation Limitations:** `tests/synthetic_ocr_eval_dataset.py` measures only deterministic parser extraction performance on clean synthetic text strings—not Tesseract `ocr_confidence`, end-to-end raster OCR error rates, or real-world clinical accuracy. Real-world validation requires an ethics-approved de-identified multi-hospital dataset covering skewed/low-DPI scans, clinician-adjudicated ground truth, precision/recall/omission intervals, and confidence calibration.
-
-## Laboratory Test Catalogue & Standardization (Milestone 04B)
-
-- **Canonical Catalogue (`/catalogue` & `/api/v1/catalogue/...`):** Seeds 9 clinical test categories (`Complete Blood Count (CBC)`, `Blood Glucose`, `Lipid Profile`, `Liver Function`, `Kidney Function`, `Thyroid Function`, `Urine Analysis`, `Electrolytes`, `Inflammatory Markers`), common analytes, unit catalogue entries, and curated aliases without inventing generic reference ranges.
-- **Ambiguity & Lossless Provenance:** Ambiguous labels (e.g., `Blood Sugar`, `Cholesterol`, `Bilirubin`) surface manual-review options without guessing. Explicit unit conversions require analyte-specific `unit_conversion_rules` and preserve verbatim `original_value_text`, `original_numeric_value`, `original_unit`, and `conversion_provenance_json` alongside standardized results.
-- **Tenant Reference Intervals:** `lab_reference_intervals` isolates laboratory-provided age/sex intervals per organization (`ORG_ADMIN`, `DOCTOR`, `LABORATORY_STAFF` only) while preserving original printed ranges verbatim.
-
-## Longitudinal Biomarker Analytics (Milestone 04C)
-
-- **Verified Historical Tracking (`/analytics` & `/api/v1/analytics/...`):** Groups confirmed `is_verified=true` laboratory results chronologically using canonical test identity (`0011_longitudinal_analytics` indexes) while preserving original printed values, units, and unmapped historical markers safely.
-- **Unit, Reference Interval & Comparison Safety:** Plotted series and date-to-date comparisons combine values only when units match or convert via validated analyte-specific rules. Reference interval evaluation enforces age/sex applicability when known, withholds automatic classification when intervals are missing or overlapping, and separates lab intervals from clinical diagnoses.
-- **Transparent Mathematical Pattern Flags:** Surfaces interval outliers, ≥25% consecutive step shifts, 3-point monotonic sequences, and sparse baselines with explicit rule explanations and non-diagnostic disclaimers.
-- **Secure Longitudinal Report Generation (`/api/v1/reports/...` & `/analytics`):** Programmatic PyMuPDF report generation producing downloadable PDFs over strictly verified measurements, evaluated intervals, unit-conversion provenance, non-diagnostic mathematical indicators (`0012_longitudinal_reports`), and optional evidence-linked AI educational summary section (`include_ai_summary_id`). Persists metadata with SHA-256 checksums, stores PDFs privately outside public web directories without exposing internal storage keys, enforces independent authorization checks at creation and download, and audits every view/generate/download attempt.
-- **AI-Assisted Laboratory Intelligence (`/api/v1/ai-summaries/...` & `/analytics`):** Provider-independent non-diagnostic intelligence (`local_grounded`, `disabled`, or key-isolated `gemini`/`openai`) generating structured 7-part summaries strictly from verified analytics (`0015_ai_intelligence_summaries`). Traces every finding back to verified `source_result_ids`, distinguishes observed data, mathematical flags, missing/uncertain gaps, and general education, defends against prompt injection in untrusted lab text, and enforces tenant/consent authorization plus retention/deletion policies.
-- **OCR & Durable Background Worker Endpoints:**
-  - `POST /api/v1/documents/{document_id}/process` (`202 Accepted`, atomic PostgreSQL job + transactional outbox insert, duplicate job & retry caps enforced; retries broker outages via outbox relay)
-  - `GET /api/v1/documents/{document_id}/processing`
-  - `GET /api/v1/documents/{document_id}/extracted-results`
-  - `PUT /api/v1/extracted-results/{candidate_id}`
-  - `POST /api/v1/extracted-results/{candidate_id}/approve`
-  - `POST /api/v1/extracted-results/{candidate_id}/reject`
-  - `GET /api/v1/ocr/operations` (org-scoped non-PHI Celery/Redis queue health, outbox counters, worker availability, failed job & retry summary)
-  - `POST /api/v1/ocr/outbox/publish` (org-scoped manual relay trigger for pending/retry outbox events using `FOR UPDATE SKIP LOCKED`)
-  - `POST /api/v1/ocr/jobs/{job_id}/retry` (manual recovery of failed jobs preserving historical records)
-  - `POST /api/v1/ocr/jobs/recover-stalled` (concurrency-safe `SKIP LOCKED` stalled/unpublished/lost-worker recovery and optional re-queue)
-- **Local Setup & Docker Celery/Redis Operations:** Install Tesseract OCR locally (`brew install tesseract` on macOS, `tesseract-ocr` + `tesseract-ocr-eng` on Debian/Docker) alongside `pymupdf`, `pillow`, `pytesseract`, `celery`, and `redis`. In Docker Compose, `labsense-redis` (internal network only, `--appendonly yes`, `--appendfsync everysec`, `--save 60 1`, `--maxmemory-policy noeviction`) and `labsense-celery-worker` run automatically with `OCR_PROCESSING_BACKEND=celery_redis`.
-  - Inspect worker health: `docker compose exec celery-worker celery -A app.core.celery_app:celery_app inspect ping`
-  - Inspect queue depth (zero PHI): `docker compose exec redis redis-cli llen ocr_processing`
-  - Recover failed, unpublished, or stalled jobs: query `GET /api/v1/ocr/operations`, trigger `POST /api/v1/ocr/outbox/publish`, or call `POST /api/v1/ocr/jobs/{job_id}/retry` / `POST /api/v1/ocr/jobs/recover-stalled`.
-
-## Production Security & Reliability Hardening (Milestone 06A / 06A.1)
-
-- **Distributed Redis Rate Limiting (`app/core/rate_limit.py`):** Atomic Lua sorted-set sliding windows across workers/replicas (`RATE_LIMIT_BACKEND=redis` required in staging/production and active in Docker Compose without exposing Redis host ports), hashed account-level login throttling, MFA/recovery throttling, and AI/report generation limits — storing zero PHI or raw emails in Redis.
-- **TOTP MFA, Email Verification & Password Recovery (`app/services/security_auth_service.py`):** RFC 6238 TOTP enrollment with Encrypt-then-MAC secrets (`AUTH_MFA_ENCRYPTION_KEY`), 10 single-use hashed recovery codes, single-use `/auth/mfa/challenge` login enforcement, reauthentication before MFA disablement, single-use CSPRNG hashed verification/reset tokens (`local_dev_mailbox` in dev, `smtp` or fail-closed `503` in prod), and immediate full session revocation on password recovery.
-- **PostgreSQL Audit Role & Immutability (`0016` & `0017`):** Trigger `trg_audit_logs_immutable` plus dedicated non-superuser runtime role `labsense_app` (`SELECT, INSERT` only on `audit_logs`; `UPDATE`, `DELETE`, `TRUNCATE`, `ALTER` denied), separated from migration owner `MIGRATION_DATABASE_URL`.
-- **Private S3 SSE-KMS Storage & ClamAV Profile (`app/core/storage.py`, `app/core/malware_scan.py`):** `S3CompatibleStorage` (`boto3` SigV4, `ACL=private`, `aws:kms` / `AES256`, opaque keys) + optional internal-only Docker `clamav` service (`docker compose --profile security up -d`). `GET /api/v1/system/info` reports `malware_scanner_active: true` only when ClamAV is live and responding `PONG`.
-- **Retention & Legal Holds (`app/services/retention_service.py`, `app/tasks/maintenance_tasks.py`):** Idempotent scheduled cleanup purging expired credentials/AI narratives/stale OCR text while preserving `audit_logs` and honoring `medical_documents.legal_hold` (`POST /api/v1/documents/{document_id}/legal-hold`). See [Security & Regulatory Compliance](docs/security-and-compliance.md).
-
-## HL7 FHIR R4 Interoperability (Milestone 06B / 06B.1)
-
-- **Decoupled FHIR R4 (`4.0.1`) Layer (`backend/app/fhir/`):** Exports standardized `Patient`, `Organization`, `Practitioner`, `DiagnosticReport`, `Observation`, `DocumentReference`, `Consent`, `Composition`, and `Bundle` (`collection`, `document`, `transaction`) payloads without altering internal relational models or fabricating `ServiceRequest` orders.
-- **Schema Conformance & Non-Guessing Terminology:** Combines `fhir.resources.R4B` Pydantic schema checks with LabSense HL7 FHIR R4 (`4.0.1`) rules (`bdl-1`, `bdl-3`, `bdl-9`, `ppc-1`), verified-only non-rejected observations, `DiagnosticReport.presentedForm`, `v3-Confidentiality#R` legal-hold labeling, original units/values alongside conversion provenance, and strict LOINC/UCUM allowlists.
-- **Tenant, Consent, Retention & Local vs External Clarity (`/fhir` & `/api/v1/fhir/...`):** Enforces patient ownership or 6-step clinical consent, legal-hold/retention gates (`410` on soft-deleted documents), sliding-window rate limits, audit logging, and metadata-only `fhir_export_records` (`0018_fhir_interoperability`). External FHIR synchronization remains disabled (`external_fhir_sync_live: false`); isolated synthetic HAPI FHIR R4 verification is available via `docker compose --profile fhir-test up -d` and `backend/scripts/verify_hapi_fhir_r4.py`.
-
-## External Healthcare Integrations & SMART Sandbox (Milestone 06C)
-
-- **Organization Integration Registry & SSRF Policy (`app/integrations/`, `/api/v1/organizations/{organization_id}/integrations`):** Tenant-scoped external HIS/LIS/EHR FHIR configuration (`external_fhir_integrations`, `0019`) with dedicated HKDF + AES-256-GCM encryption for client secrets, OAuth tokens, and PKCE verifiers (`INTEGRATION_SECRET_ENCRYPTION_KEY`), plus SSRF protection blocking loopback, private RFC 1918, cloud metadata endpoints, DNS rebinding, redirects, and non-HTTPS schemes outside explicitly allowlisted dev sandboxes.
-- **SMART on FHIR OAuth 2.0 + PKCE + OIDC (`app/integrations/smart_oauth.py`):** Authorization Code + PKCE `S256` flow backed by `Authlib` & `PyJWT`, redirect URI validation, single-use CSRF `state`, token refresh/revocation, and JWKS RS256 OIDC `id_token` validation.
-- **Capability Discovery & Consent-Verified Outbound Transfers (`app/tasks/integration_tasks.py`):** `/discover` fetches and parses `CapabilityStatement`; explicit user-triggered outbound transfers execute in Celery (`transfer_job_id` opaque argument only), re-checking `authorize_patient_clinical_access` (active patient consent) and server capabilities before transmission.
-- **Controlled Inbound FHIR Ingestion & Quarantine (Milestone 06D / 06D.2, `/inbound`, `0020_inbound_fhir_quarantine`):** External FHIR R4 payloads (`Patient`, `Observation`, `DiagnosticReport`, `DocumentReference` with inline base64 attachments only, `Organization`, `Practitioner`, or `collection`/`transaction` `Bundle` — `document` Bundles unsupported without Composition workflow) authenticate via organization member Bearer token or signed `X-LabSense-Signature` HMAC-SHA256 + single-use PostgreSQL-enforced `X-LabSense-Nonce`, pass structural & sanitization gates (`app/fhir/inbound_validator.py`), store encrypted `q1:` payloads in private storage + AES-256-GCM quarantine items processed asynchronously via Celery (`app/tasks/inbound_fhir_tasks.py`), expose non-PHI operations telemetry (`GET .../inbound-fhir/operations`), enforce live ClamAV scanning before `DocumentReference` approval and Celery Beat periodic retention cleanup, run conservative org-scoped patient matching (never auto-merging on demographics) and conflict detection, and require explicit clinician (`DOCTOR`/`LABORATORY_STAFF`) review plus active `PatientConsent` before appending verified `TestResult` measurements. See [Inbound FHIR Architecture](docs/inbound-fhir-architecture.md).
-- **Isolated Local SMART + HAPI Sandbox & UI (`/integrations`):** Run `docker compose --profile smart-sandbox up -d` to launch the isolated pinned `smart-sandbox` (port `8095`) and `hapi-fhir` (port `8090`) development services (disabled in the default production stack, synthetic test data only).
-
-## Running Automated Checks & Tests
-
-### Backend
-```bash
+# Backend static lint, Alembic SQL check & full PostgreSQL test suite
 cd backend
 .venv/bin/ruff check app tests alembic scripts
 TEST_POSTGRES_REQUIRED=1 .venv/bin/pytest -q
 .venv/bin/alembic upgrade head --sql > /dev/null
-```
 
-### Frontend
-```bash
-cd frontend
+# Frontend lint, strict TypeScript check, Vitest suite & production build
+cd ../frontend
 npm run lint
 npm run typecheck
 npm test
 npm run build
 ```
 
-## Documentation
+### Verified Test & CI Results
 
-- [Architecture Overview](docs/architecture.md)
+- **Backend (`pytest` with `TEST_POSTGRES_REQUIRED=1` on CI PostgreSQL 16 + Redis 7, run [`50044661883`](https://github.com/Ihtisham001/labsense/actions/runs/50044661883)):** `186 passed`
+- **Frontend (`vitest run`, ESLint, `tsc --noEmit`):** `11 test files, 42 passed` (plus clean `next build` in CI)
+- **Supply Chain, Secret & Container Security (CI Run [`50044661883`](https://github.com/Ihtisham001/labsense/actions/runs/50044661883)):**
+  - `Gitleaks` full commit history & directory scan: `0` leaks detected
+  - `pip-audit` against hash-pinned `backend/requirements.lock`: passed
+  - `npm audit` against frontend lockfile: passed
+  - `Trivy` container scans (`labsense-backend` Debian 13 + `labsense-frontend` Alpine 3.25, `CRITICAL,HIGH`, `ignore-unfixed: true`, `exit-code: 1`): passed
+
+---
+
+## Security Architecture & Design Decisions
+
+- **Role Separation & Database Audit Immutability:** DDL migrations execute using `MIGRATION_DATABASE_URL`, while application APIs and Celery workers run under the non-superuser `labsense_app` PostgreSQL role. `audit_logs` is enforced append-only via `trg_audit_logs_immutable` plus PostgreSQL privilege restrictions (`SELECT`, `INSERT` only; `UPDATE`, `DELETE`, `TRUNCATE`, `ALTER` denied).
+- **Zero PHI in Redis:** Redis stores opaque rate-limit counters (hashed keys) and opaque UUID Celery task references (`job_id`, `transfer_job_id`). All clinical payloads and OCR outputs stay inside PostgreSQL or encrypted object storage (`q1:` AES-256-GCM quarantine envelopes).
+- **Cryptographic Key Isolation:** Dedicated master keys with HKDF-SHA256 domain separation isolate JWT signing (`AUTH_JWT_SECRET`), TOTP MFA seed encryption (`AUTH_MFA_ENCRYPTION_KEY`), external OAuth/HMAC credentials (`INTEGRATION_SECRET_ENCRYPTION_KEY`), and inbound quarantine payloads (`INBOUND_QUARANTINE_ENCRYPTION_KEY`), with key-ID versioning for non-destructive rotation.
+- **No Silent Clinical Promotion:** Deterministic OCR extraction (`app/core/lab_parser.py`) and inbound FHIR ingestion (`app/services/inbound_fhir_service.py`) explicitly disallow automatic diagnosis, unit guessing, demographic auto-merging, or unreviewed promotion into `test_results`. Workers re-verify active user status, organization membership, patient-organization linkage, and non-expired consent immediately prior to reading binaries and committing results.
+- **Sandboxed File Handling & SSRF Controls:** Medical document previews stream with `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`, and strict sandbox CSP headers. Outbound FHIR capability discovery and SMART OAuth endpoints block loopback, RFC 1918 private networks, link-local metadata endpoints, redirects, and DNS rebinding.
+
+---
+
+## Known Limitations
+
+- **Development Stubs vs. Production Infrastructure:** Default local/Compose configuration uses `LocalPrivateFilesystemStorage`, `local_dev_mailbox`, `local_grounded` AI intelligence, and `MALWARE_SCANNER_BACKEND=disabled_dev` unless the optional `clamav` / `minio` profiles or external SMTP, S3 SSE-KMS, AI API keys, and KMS secrets are configured. Production startup fails closed when required external security providers are unconfigured.
+- **OCR Accuracy Evaluation Scope:** Included OCR evaluation fixtures verify deterministic parser behavior on synthetic text strings rather than statistically calibrated accuracy across real-world skewed, multi-hospital scanned images.
+- **No External EHR Certification / Live Cloud Sync:** External FHIR integrations (`SMART App Launch` and `HAPI FHIR`) are verified against isolated local synthetic sandboxes (`--profile smart-sandbox`), not live clinical EHR deployments or institutional HIPAA/ONC certifications.
+- **Portfolio Scope:** LabSense is published as a local/Docker-reproducible engineering portfolio repository without hosted cloud infrastructure.
+
+---
+
+## Non-Diagnostic & Synthetic-Data Disclaimer
+
+> **Non-Diagnostic Platform:** LabSense is strictly an educational and software-engineering demonstration of healthcare record management, mathematical laboratory trend visualization, and HL7 FHIR R4 interoperability. It is **not** a medical device, does **not** perform clinical diagnosis, and does **not** generate treatment recommendations.
+>
+> **Synthetic Data Only:** All patient names, MRNs, laboratory measurements, documents, clinicians, organizations, and FHIR bundles in this repository and its screenshots are **100% synthetic demonstration data**. Detailed milestone implementation history is documented in [docs/architecture.md](docs/architecture.md).
+
+---
+
+## Further Documentation
+
+- [Architecture Overview & Milestone History](docs/architecture.md)
 - [Database Foundation & Access Control](docs/database-schema.md)
 - [Security & Regulatory Compliance](docs/security-and-compliance.md)
-- [Inbound FHIR Architecture (Design Assessment)](docs/inbound-fhir-architecture.md)
-- [Production Deployment & Disaster Recovery Readiness](docs/deployment-and-dr.md)
+- [Inbound FHIR Quarantine Architecture](docs/inbound-fhir-architecture.md)
+- [Production Deployment & Disaster Recovery](docs/deployment-and-dr.md)
 - [Controlled Staging Preparation & TLS Architecture](docs/staging-preparation-07a.md)
-- [Release Candidate Operations & Packaging](docs/release-candidate-07c.md)
+- [Release Candidate Operations](docs/release-candidate-07c.md)
